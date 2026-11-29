@@ -1,0 +1,5 @@
+build/
+workgroup/
+__pycache__/
+*.pdb
+*.stackdump

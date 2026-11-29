@@ -1,0 +1,19 @@
+// The file's side: an xf::Scene written to and read from FBX with Autodesk's FBX SDK.
+#pragma once
+#include <string>
+#include <vector>
+#include "scene.h"
+
+namespace xf {
+
+struct ExportOptions {
+    bool ascii = false;
+};
+
+// Files are written Y up, in centimetres, in the FBX 2020 binary (or text) layout.
+bool ExportFbx(const std::wstring& path, const Scene& scene, const ExportOptions& options, std::vector<std::wstring>& notes, std::wstring& error);
+
+// Any version the SDK reads. The result is Y up and in the units of scene.centimetresPerUnit, whatever the file uses.
+bool ImportFbx(const std::wstring& path, Scene& scene, std::vector<std::wstring>& notes, std::wstring& error);
+
+}  // namespace xf
