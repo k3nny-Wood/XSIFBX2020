@@ -5,5 +5,7 @@
 3. **Cameras, lights and transform animation** (built).
 4. **Characters** (built): skeletons, envelopes, shape keys, neutral poses, vertex creases.
 
-Open: pivots kept as pivots, instances, several animation takes, checks with Maya, 3ds Max
-and Unreal, characters from real productions.
+5. **Instances** (built): Softimage model instances, and shared meshes of other programs' files.
+
+Open: pivots kept as pivots, several animation takes, checks with Maya, 3ds Max and Unreal, characters from real
+productions.

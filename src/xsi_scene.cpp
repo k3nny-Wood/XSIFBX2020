@@ -9,10 +9,13 @@
 #include <xsi_kinematics.h>
 #include <xsi_kinematicstate.h>
 #include <xsi_meshbuilder.h>
+#include <xsi_model.h>
 #include <xsi_null.h>
 #include <xsi_polygonmesh.h>
 #include <xsi_primitive.h>
+#include <algorithm>
 #include <cfloat>
+#include <map>
 #include <set>
 
 using namespace XSI;
@@ -249,30 +252,73 @@ bool BuildMesh(const xf::Mesh& in, const CString& name, X3DObject& parent, X3DOb
     return true;
 }
 
+// An instance of a model, under the given parent.
+bool MakeInstance(const X3DObject& model, const CString& name, X3DObject& parent, X3DObject& instance) {
+    // (from a script: the command hands back what it made only there)
+    const wchar_t* const code = LR"vbs(
+Function XfInstance(xfModel)
+    Set xfMade = Application.Instantiate(xfModel)
+    XfInstance = xfMade(0).FullName
+End Function
+)vbs";
+    if (Model(model.GetRef()).GetModelKind() != siModelKind_Regular || model.GetType() != L"#model") return false;
+    CValueArray arguments;
+    arguments.Add(CValue(model.GetFullName()));
+    CValue result;
+    if (Application().ExecuteScriptProcedure(CString(code), L"VBScript", L"XfInstance", arguments, result) != CStatus::OK) return false;
+    CRef found;
+    found.Set(CString(result));
+    instance = X3DObject(found);
+    if (!instance.IsValid()) return false;
+    CRefArray moved;
+    moved.Add(instance.GetRef());
+    const X3DObject now(instance.GetParent());
+    if (!now.IsValid() || now.GetObjectID() != parent.GetObjectID()) parent.AddChild(moved);
+    instance.PutName(name);
+    return true;
+}
+
 }  // namespace
 
 void ReadScene(const std::vector<X3DObject>& roots, xf::Scene& scene, std::vector<std::wstring>& notes, bool animation) {
     ReadTimeline(scene);
-    std::set<ULONG> seen;
+    // An instance shows its model's objects, so one object may be listed once for itself and once per instance showing
+    // it. `context` tells these apart: -1, or the node of the nearest instance above.
+    std::set<std::pair<int, ULONG>> seen;
     std::vector<X3DObject> objects;
+    std::vector<int> contexts;
+    std::map<ULONG, std::pair<int, std::vector<int>>> meshes;   // object -> its mesh and material slots
+    std::vector<std::pair<int, ULONG>> instances;               // node -> its model's object
     MaterialReader materials;
-    struct Item { X3DObject object; int parent; };
+    struct Item { X3DObject object; int parent; int context; std::vector<ULONG> showing; };   // showing: the models being copied
     std::vector<Item> stack;
-    for (size_t i = roots.size(); i-- > 0;) stack.push_back({roots[i], -1});
+    for (size_t i = roots.size(); i-- > 0;) stack.push_back({roots[i], -1, -1, {}});
     while (!stack.empty()) {
         const Item item = stack.back();
         stack.pop_back();
-        if (!item.object.IsValid() || !seen.insert(item.object.GetObjectID()).second) continue;
+        if (!item.object.IsValid() || !seen.insert({item.context, item.object.GetObjectID()}).second) continue;
         if (item.object.GetType() == L"Texture Support") continue;   // only Softimage knows these projection helpers
         xf::Node node;
         node.name = Text(item.object.GetName());
         node.parent = item.parent;
+        node.instanced = item.context >= 0;
         ReadTransform(item.object, node);
         const CString type = item.object.GetType();
         node.joint = type == L"root" || type == L"bone" || type == L"eff";
         if (type == L"polymsh") {
-            xf::Mesh mesh;
-            if (ReadMesh(item.object, mesh, materials, scene, node.materials, notes)) { node.mesh = int(scene.meshes.size()); scene.meshes.push_back(std::move(mesh)); }
+            // a mesh without envelope or shapes is the same wherever an instance shows it
+            const auto known = meshes.find(item.object.GetObjectID());
+            if (known != meshes.end()) {
+                node.mesh = known->second.first;
+                node.materials = known->second.second;
+            } else {
+                xf::Mesh mesh;
+                if (ReadMesh(item.object, mesh, materials, scene, node.materials, notes)) {
+                    node.mesh = int(scene.meshes.size());
+                    scene.meshes.push_back(std::move(mesh));
+                    if (!HasDeformers(item.object)) meshes[item.object.GetObjectID()] = {node.mesh, node.materials};
+                }
+            }
         } else if (type == L"camera") {
             ReadCameraObject(item.object, scene, node);
         } else if (type == L"light") {
@@ -282,53 +328,147 @@ void ReadScene(const std::vector<X3DObject>& roots, xf::Scene& scene, std::vecto
         }
         if (animation) SampleObject(item.object, scene, node);
         objects.push_back(item.object);
+        contexts.push_back(item.context);
         const int index = int(scene.nodes.size());
         scene.nodes.push_back(std::move(node));
-        const CRefArray children = item.object.GetChildren();
-        for (LONG i = children.GetCount(); i-- > 0;) {
-            const X3DObject child(children[i]);
-            if (child.IsValid()) stack.push_back({child, index});
+        auto push = [&](const CRefArray& children, int context, const std::vector<ULONG>& showing) {
+            for (LONG i = children.GetCount(); i-- > 0;) {
+                const X3DObject child(children[i]);
+                if (child.IsValid()) stack.push_back({child, index, context, showing});
+            }
+        };
+        // (pushed first, so listed after the model's copies) the object's own children
+        push(item.object.GetChildren(), item.context, item.showing);
+        if (type == L"#model") {
+            const Model instance(item.object.GetRef());
+            if (instance.GetModelKind() == siModelKind_Instance) {
+                const Model master = instance.GetInstanceMaster();
+                if (!master.IsValid()) notes.push_back(Text(item.object.GetName()) + L": the model this instance copies is missing");
+                else if (std::find(item.showing.begin(), item.showing.end(), master.GetObjectID()) == item.showing.end()) {
+                    instances.push_back({index, master.GetObjectID()});
+                    std::vector<ULONG> showing = item.showing;
+                    showing.push_back(master.GetObjectID());
+                    push(X3DObject(master.GetRef()).GetChildren(), index, showing);
+                }
+            }
         }
     }
+    // models that travel along with their instances are noted, so that an import can make instances again
+    for (const auto& instance : instances)
+        for (size_t i = 0; i < objects.size(); ++i)
+            if (contexts[i] < 0 && objects[i].GetObjectID() == instance.second) {
+                scene.nodes[size_t(instance.first)].instanceOf = int(i);
+                scene.nodes[i].model = true;
+                break;
+            }
     // once every node is known: chains and neutral poses from world transforms, then envelopes and shapes
     for (size_t i = 0; i < scene.nodes.size(); ++i) ReadFromWorld(objects[i], scene, scene.nodes[i], animation);
+    std::set<int> done;
     for (size_t i = 0; i < scene.nodes.size(); ++i)
-        if (scene.nodes[i].mesh >= 0) ReadDeformers(objects[i], objects, scene, scene.meshes[size_t(scene.nodes[i].mesh)], animation, notes);
+        if (scene.nodes[i].mesh >= 0 && done.insert(scene.nodes[i].mesh).second)
+            ReadDeformers(objects[i], objects, contexts, contexts[i], scene, scene.meshes[size_t(scene.nodes[i].mesh)], animation, notes);
 }
 
 bool BuildScene(const xf::Scene& scene, X3DObject parent, std::vector<X3DObject>& created, std::vector<std::wstring>& notes) {
-    created.assign(scene.nodes.size(), X3DObject());
+    const size_t count = scene.nodes.size();
+    created.assign(count, X3DObject());
     bool all = true;
     if (scene.Animated()) WriteTimeline(scene);   // first: keys are placed by the frame rate in force
     MaterialBuilder materials(scene);
-    for (size_t i = 0; i < scene.nodes.size(); ++i) {
+
+    // What becomes of each node. A Softimage instance brings its model's objects with it, so the copies listed under it
+    // are not made. Other objects sharing a mesh become instances too: the first is made a model holding the mesh, and
+    // the rest instance that model. (Only objects without children: those would turn up in every instance.)
+    std::vector<char> shown(count, 0), parents(count, 0);
+    std::vector<int> instanceOf(count, -1);
+    std::vector<char> holder(count, 0);
+    for (size_t i = 0; i < count; ++i) {
         const xf::Node& node = scene.nodes[i];
-        X3DObject under = node.parent >= 0 && size_t(node.parent) < i ? created[size_t(node.parent)] : parent;
-        if (!under.IsValid()) under = parent;
-        const CString name(node.name.c_str());
-        X3DObject object;
-        bool made = false;
-        if (node.mesh >= 0 && size_t(node.mesh) < scene.meshes.size()) {
-            const xf::Mesh& mesh = scene.meshes[size_t(node.mesh)];
-            made = BuildMesh(mesh, name, under, object, notes);
-            all = all && made;
-            if (made && !node.materials.empty()) materials.Assign(object, node, mesh, notes);
+        const int up = node.parent >= 0 && size_t(node.parent) < i ? node.parent : -1;
+        if (up >= 0) {
+            parents[size_t(up)] = 1;
+            shown[i] = shown[size_t(up)] || (node.instanced && scene.nodes[size_t(up)].instanceOf >= 0);
         }
-        if (!made && node.camera >= 0) made = MakeCamera(scene.cameras[size_t(node.camera)], name, under, object);
-        if (!made && node.light >= 0) made = MakeLight(scene.lights[size_t(node.light)], name, under, object);
-        if (!made) {
-            Null null;
-            if (under.AddNull(name, null) != CStatus::OK) { notes.push_back(node.name + L": could not be made"); all = false; continue; }
-            object = null;
-        }
-        WriteTransform(node, object);
-        created[i] = object;
+        instanceOf[i] = node.instanceOf;
     }
+    std::map<std::pair<int, std::vector<int>>, std::vector<size_t>> sharing;
+    for (size_t i = 0; i < count; ++i) {
+        const xf::Node& node = scene.nodes[i];
+        if (shown[i] || parents[i] || node.mesh < 0 || size_t(node.mesh) >= scene.meshes.size()) continue;
+        const xf::Mesh& mesh = scene.meshes[size_t(node.mesh)];
+        if (mesh.bones.empty() && mesh.shapes.empty()) sharing[{node.mesh, node.materials}].push_back(i);
+    }
+    for (const auto& group : sharing) {
+        if (group.second.size() < 2) continue;
+        holder[group.second[0]] = 1;
+        for (size_t k = 1; k < group.second.size(); ++k) instanceOf[group.second[k]] = int(group.second[0]);
+    }
+    // an instance can be made once its model is complete
+    std::vector<char> done(count, 0);
+    auto complete = [&](int model) {
+        std::vector<char> in(count, 0);
+        for (size_t i = size_t(model); i < count; ++i) {
+            const int up = scene.nodes[i].parent;
+            in[i] = int(i) == model || (up >= 0 && size_t(up) < i && in[size_t(up)]);
+            if (in[i] && !shown[i] && !done[i]) return false;
+        }
+        return true;
+    };
+
+    std::vector<X3DObject> geometry(count);   // the mesh object of a node that has one: not always the node's object
+    for (bool moved = true; moved;) {
+        moved = false;
+        for (size_t i = 0; i < count; ++i) {
+            const xf::Node& node = scene.nodes[i];
+            const int up = node.parent >= 0 && size_t(node.parent) < i ? node.parent : -1;
+            if (done[i] || shown[i] || (up >= 0 && !done[size_t(up)])) continue;
+            const int source = instanceOf[i];
+            if (source >= 0 && size_t(source) < count && !complete(source)) continue;
+            done[i] = 1;
+            moved = true;
+            X3DObject under = up >= 0 ? created[size_t(up)] : parent;
+            if (!under.IsValid()) under = parent;
+            const CString name(node.name.c_str());
+            X3DObject object;
+            bool made = false;
+            if (source >= 0 && size_t(source) < count && created[size_t(source)].IsValid()) {
+                made = MakeInstance(created[size_t(source)], name, under, object);
+                if (!made) notes.push_back(node.name + L": the instance could not be made");
+            }
+            if (!made && (node.model || holder[i])) {
+                Model model;
+                made = under.AddModel(CRefArray(), name, model) == CStatus::OK;
+                if (made) object = X3DObject(model.GetRef());
+            }
+            if ((!made || holder[i]) && source < 0 && node.mesh >= 0 && size_t(node.mesh) < scene.meshes.size()) {
+                const xf::Mesh& mesh = scene.meshes[size_t(node.mesh)];
+                X3DObject inside = holder[i] && made ? object : under, built;
+                const bool ok = BuildMesh(mesh, name, inside, built, notes);
+                all = all && ok;
+                if (ok) {
+                    geometry[i] = built;
+                    if (!node.materials.empty()) materials.Assign(built, node, mesh, notes);
+                    if (!holder[i]) { object = built; made = true; }
+                }
+            }
+            if (!made && node.camera >= 0) made = MakeCamera(scene.cameras[size_t(node.camera)], name, under, object);
+            if (!made && node.light >= 0) made = MakeLight(scene.lights[size_t(node.light)], name, under, object);
+            if (!made) {
+                Null null;
+                if (under.AddNull(name, null) != CStatus::OK) { notes.push_back(node.name + L": could not be made"); all = false; continue; }
+                object = null;
+            }
+            WriteTransform(node, object);
+            created[i] = object;
+        }
+    }
+    for (size_t i = 0; i < count; ++i)
+        if (!done[i] && !shown[i]) { notes.push_back(scene.nodes[i].name + L": could not be placed among the instances"); all = false; }
     // envelopes bind in the file's bound pose, so they come before the animation moves anything
-    for (size_t k = 0; k < scene.nodes.size(); ++k)
-        if (scene.nodes[k].mesh >= 0 && created[k].IsValid())
-            BuildDeformers(scene, scene.nodes[k], scene.meshes[size_t(scene.nodes[k].mesh)], created, created[k], notes);
-    for (size_t k = 0; k < scene.nodes.size(); ++k)
+    for (size_t k = 0; k < count; ++k)
+        if (scene.nodes[k].mesh >= 0 && geometry[k].IsValid())
+            BuildDeformers(scene, scene.nodes[k], scene.meshes[size_t(scene.nodes[k].mesh)], created, geometry[k], notes);
+    for (size_t k = 0; k < count; ++k)
         if (created[k].IsValid()) WriteAnimationOf(scene.nodes[k], scene, created[k], notes);
     return all;
 }

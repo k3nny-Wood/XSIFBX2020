@@ -20,7 +20,7 @@ The add-on is written to `workgroup\Addons\XsiFbx`. In Softimage, connect the `w
 - **File > Import > FBX 2020 (XsiFbx)...** builds the file's objects under the scene root.
 - Scripting:
   - `Application.XsiFbxExport File, SelectionOnly, Ascii, EmbedTextures, Animation`
-  - `Application.XsiFbxImport File, Materials, FindTextures, Animation`
+  - `Application.XsiFbxImport File, Materials, FindTextures, Animation, Instances`
 
 Files are written Y up, in centimetres, as binary FBX 2020 (or text). Import reads whatever the SDK reads and converts
 other up axes and units: a Softimage unit counts as 10 cm.
@@ -55,15 +55,24 @@ other up axes and units: a Softimage unit counts as 10 cm.
 - Shape keys with their weights and weight animation (applied through the animation mixer on import).
 - Neutral poses (exported as the transform they add up to) and vertex creases.
 
+**Instances**
+- Export: a Softimage model instance is written as the objects it shows, sharing their meshes with the model. A file
+  exported with the model in it comes back into Softimage as the model and real instances of it.
+- Import of other programs' files: objects sharing a mesh become Softimage instances. The first one is made a **model**
+  holding the mesh (so it gains a level in the hierarchy), the others are instances of that model.
+- Objects get a copy of their own instead when their materials differ, when they have children, or when bones or shape
+  keys move them. `Instances` set to False gives every object its own copy.
+
 ## Limits
 
+- A Softimage instance is drawn by whatever draws model instances: the XsiVulkanViewport add-on has no support for them.
+- Geometry clones are exported as separate meshes.
 - Chains arrive as nulls moved by keys: the solver, constraints, expressions and rig controls are not carried.
 - One envelope per mesh. Dual quaternion skinning comes in as default blending. In-between shapes are left out, and only
   shapes relative to the object are read correctly on export.
 - Meshes without envelope or shapes are written as they are shown, deformations included, without geometry subdivision.
 - Only a file's first animation take is imported. Material, visibility and other parameter animation is not carried.
 - A node with pivots, offsets or pre/post rotation is imported as the transform they add up to.
-- Instances of one mesh become separate meshes. Softimage model instances are not carried.
 - Light strength is the file's number divided by 100; programs differ widely in what a strength means.
 - Texture tiling and offsets, and per-picture UV sets, are not carried.
 - Blender's newer FBX importer ignores metalness pictures in files Blender did not write.
@@ -78,7 +87,9 @@ other up axes and units: a Softimage unit counts as 10 cm.
     python tools\xsitest.py test\materials.vbs     materials and pictures through a file
     python tools\xsitest.py test\animation.vbs     cameras, lights, constraints and curves through a file
     python tools\xsitest.py test\characters.vbs    envelopes, chains, shapes, neutral poses through a file
+    python tools\xsitest.py test\instances.vbs     model instances through a file, and with instances switched off
     python tools\xsitest.py test\files.vbs         the commands, text files, file names, unreadable files
     python test\interop_blender.py                 Blender -> Softimage -> Blender (set BLENDER if not 5.2)
+    python test\interop_instances.py               the same for Blender's linked duplicates
 
 `Application.XsiFbxCopy(File)` copies the selection through a file and reports every difference.

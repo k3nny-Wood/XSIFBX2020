@@ -15,6 +15,7 @@ struct ImportOptions {
     bool materials = true;
     bool findTextures = true;     // materials without pictures get the ones lying beside the file (Megascans naming)
     bool animation = true;
+    bool instances = true;        // objects sharing a mesh stay shared; off: every one gets a copy of its own
 };
 
 // Files are written Y up, in centimetres, in the FBX 2020 binary (or text) layout.

@@ -17,6 +17,10 @@ constexpr double kFullCrease = 10.0;
 
 // on a node whose normals are only what its hard edges give: an import then leaves them to the program
 const char* const kComputedNormals = "XsiFbxComputedNormals";
+// Softimage's model instances: the model's number, the instance's note of it, and the mark on the copies it lists
+const char* const kModel = "XsiFbxModel";
+const char* const kInstanceOf = "XsiFbxInstanceOf";
+const char* const kInstanced = "XsiFbxInstanced";
 
 std::string Utf8(const std::wstring& s) {
     const int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0, nullptr, nullptr);
@@ -695,11 +699,20 @@ bool ExportFbx(const std::wstring& path, const Scene& in, const ExportOptions& o
     std::vector<FbxSurfaceMaterial*> materials;
     for (const Material& m : in.materials) materials.push_back(WriteMaterial(scene, m));
     std::vector<FbxNode*> nodes(in.nodes.size(), nullptr);
+    std::map<int, FbxMesh*> shared;   // meshes already written, for the nodes that name them again
+    auto number = [](FbxNode* node, const char* what, int value) {
+        FbxProperty mark = FbxProperty::Create(node, FbxIntDT, what);
+        mark.ModifyFlag(FbxPropertyFlags::eUserDefined, true);
+        mark.Set(FbxInt(value));
+    };
     for (size_t i = 0; i < in.nodes.size(); ++i) {
         const Node& n = in.nodes[i];
         const std::string name = Utf8(n.name);
         FbxNode* node = FbxNode::Create(scene, name.c_str());
         nodes[i] = node;
+        if (n.model) number(node, kModel, int(i));
+        if (n.instanceOf >= 0) number(node, kInstanceOf, n.instanceOf);
+        if (n.instanced) number(node, kInstanced, 1);
         FbxNode* parent = n.parent >= 0 && size_t(n.parent) < i ? nodes[size_t(n.parent)] : scene->GetRootNode();
         parent->AddChild(node);
         const EFbxRotationOrder order = kOrders[int(n.rotationOrder)];
@@ -730,10 +743,14 @@ bool ExportFbx(const std::wstring& path, const Scene& in, const ExportOptions& o
         if (n.light >= 0) { node->SetNodeAttribute(WriteLight(scene, in.lights[size_t(n.light)], name.c_str())); continue; }
         if (n.mesh >= 0 && size_t(n.mesh) < in.meshes.size()) {
             const Mesh& mesh = in.meshes[size_t(n.mesh)];
-            FbxMesh* written = WriteMesh(scene, mesh, name.c_str(), scale);
+            // a mesh moved by bones or shapes belongs to its one node
+            const bool alone = !mesh.bones.empty() || !mesh.shapes.empty();
+            const auto before = alone ? shared.end() : shared.find(n.mesh);
+            FbxMesh* written = before != shared.end() ? before->second : WriteMesh(scene, mesh, name.c_str(), scale);
+            if (!alone) shared[n.mesh] = written;
             node->SetNodeAttribute(written);
             for (int slot : n.materials) node->AddMaterial(materials[size_t(slot)]);
-            if (!n.materials.empty()) {
+            if (!n.materials.empty() && !written->GetElementMaterial()) {
                 FbxGeometryElementMaterial* element = written->CreateElementMaterial();
                 element->SetReferenceMode(FbxGeometryElement::eIndexToDirect);
                 if (mesh.polygonMaterials.size() == mesh.polygonSizes.size()) {
@@ -763,7 +780,7 @@ bool ExportFbx(const std::wstring& path, const Scene& in, const ExportOptions& o
     pose->SetIsBindPose(true);
     for (size_t i = 0; i < in.nodes.size(); ++i) {
         const Node& n = in.nodes[i];
-        if (n.mesh >= 0 && nodes[i]->GetMesh()) WriteDeformers(scene, in.meshes[size_t(n.mesh)], nodes[i]->GetMesh(), nodes, scale, pose);
+        if (n.mesh >= 0 && nodes[i]->GetMesh() && (!in.meshes[size_t(n.mesh)].bones.empty() || !in.meshes[size_t(n.mesh)].shapes.empty())) WriteDeformers(scene, in.meshes[size_t(n.mesh)], nodes[i]->GetMesh(), nodes, scale, pose);
     }
     if (pose->GetCount()) scene->AddPose(pose); else pose->Destroy();
 
@@ -786,6 +803,46 @@ bool ExportFbx(const std::wstring& path, const Scene& in, const ExportOptions& o
     exporter->Destroy();
     return ok;
 }
+
+namespace {
+
+// Whether an instance still lists what its model holds. (Another program may have changed one of the copies, and then
+// they are better kept as the separate objects they are.)
+bool SameAsModel(const Scene& scene, int model, int instance) {
+    auto below = [&](int top, bool marked) {
+        std::vector<int> found;
+        std::vector<char> in(scene.nodes.size(), 0);
+        for (size_t i = size_t(top) + 1; i < scene.nodes.size(); ++i) {
+            const int up = scene.nodes[i].parent;
+            if (up != top && (up < 0 || !in[size_t(up)])) continue;
+            if (up == top && marked && !scene.nodes[i].instanced) continue;   // the instance's own child
+            in[i] = 1;
+            found.push_back(int(i));
+        }
+        return found;
+    };
+    const std::vector<int> a = below(model, false), b = below(instance, true);
+    if (a.size() != b.size()) return false;
+    for (size_t k = 0; k < a.size(); ++k) {
+        const Node& x = scene.nodes[size_t(a[k])];
+        const Node& y = scene.nodes[size_t(b[k])];
+        const auto from = [&](const std::vector<int>& list, int node) { return int(std::find(list.begin(), list.end(), node) - list.begin()); };
+        if (x.name != y.name || (x.parent == model) != (y.parent == instance)) return false;
+        if (x.parent != model && from(a, x.parent) != from(b, y.parent)) return false;
+        for (int i = 0; i < 3; ++i)
+            if (std::fabs(x.translation[i] - y.translation[i]) > 1e-4 || std::fabs(x.rotation[i] - y.rotation[i]) > 1e-4 || std::fabs(x.scale[i] - y.scale[i]) > 1e-4) return false;
+        if ((x.mesh < 0) != (y.mesh < 0) || (x.camera < 0) != (y.camera < 0) || (x.light < 0) != (y.light < 0) || x.materials != y.materials) return false;
+        if (x.mesh >= 0 && x.mesh != y.mesh) {
+            const Mesh& p = scene.meshes[size_t(x.mesh)];
+            const Mesh& q = scene.meshes[size_t(y.mesh)];
+            if (p.cornerVertices != q.cornerVertices || p.positions.size() != q.positions.size()) return false;
+            for (size_t i = 0; i < p.positions.size(); ++i) if (std::fabs(p.positions[i] - q.positions[i]) > 1e-4) return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
 
 bool ImportFbx(const std::wstring& path, Scene& out, const ImportOptions& options, std::vector<std::wstring>& notes, std::wstring& error) {
     Manager manager = NewManager();
@@ -830,6 +887,10 @@ bool ImportFbx(const std::wstring& path, Scene& out, const ImportOptions& option
     struct Skinned { FbxNode* node; FbxAMatrix geometric; int mesh; };
     std::vector<Skinned> skinned;
     std::map<const FbxNode*, int> placed;
+    // a mesh used by several nodes is read once; a node with materials or an offset of its own gets its own
+    std::map<std::tuple<const FbxMesh*, std::vector<double>, bool, std::vector<int>>, int> read;
+    std::map<int, int> models;                       // the file's number for a model, and its node here
+    std::vector<std::pair<int, int>> instances;      // an instance's node here, and its model's number
     struct Item { FbxNode* node; int parent; };
     std::vector<Item> stack;
     FbxNode* root = scene->GetRootNode();
@@ -893,22 +954,39 @@ bool ImportFbx(const std::wstring& path, Scene& out, const ImportOptions& option
             if (!direct) Unroll(n.track);
         }
 
+        auto number = [&](const char* what) {
+            const FbxProperty mark = node->FindProperty(what);
+            return options.instances && mark.IsValid() ? int(mark.Get<FbxInt>()) : -1;
+        };
+        n.instanced = number(kInstanced) > 0;
+        if (number(kModel) >= 0) models[number(kModel)] = int(out.nodes.size());
+        if (number(kInstanceOf) >= 0) instances.push_back({int(out.nodes.size()), number(kInstanceOf)});
+
         const FbxNodeAttribute* attribute = node->GetNodeAttribute();
         if (attribute && attribute->GetAttributeType() == FbxNodeAttribute::eMesh) {
             const FbxProperty mark = node->FindProperty(kComputedNormals);
             const FbxAMatrix geometric(node->GetGeometricTranslation(FbxNode::eSourcePivot), node->GetGeometricRotation(FbxNode::eSourcePivot),
                                        node->GetGeometricScaling(FbxNode::eSourcePivot));
+            const bool computed = mark.IsValid() && mark.Get<FbxBool>();
+            if (options.materials)
+                for (int i = 0; i < node->GetMaterialCount(); ++i) n.materials.push_back(materialIndex(node->GetMaterial(i)));
+            const bool alone = !options.instances || node->GetMesh()->GetDeformerCount() > 0;
+            const auto key = std::make_tuple(static_cast<const FbxMesh*>(node->GetMesh()),
+                                             std::vector<double>(&geometric.Double44()[0][0], &geometric.Double44()[0][0] + 16), computed, n.materials);
+            const auto known_ = alone ? read.end() : read.find(key);
             Mesh mesh;
-            if (ReadMesh(node->GetMesh(), geometric, scale, mark.IsValid() && mark.Get<FbxBool>(), n.name, mesh, notes)) {
-                if (options.materials)
-                    for (int i = 0; i < node->GetMaterialCount(); ++i) n.materials.push_back(materialIndex(node->GetMaterial(i)));
+            if (known_ != read.end()) {
+                n.mesh = known_->second;
+            } else if (ReadMesh(node->GetMesh(), geometric, scale, computed, n.name, mesh, notes)) {
                 if (n.materials.size() < 2) mesh.polygonMaterials.clear();
                 for (int& slot : mesh.polygonMaterials) if (slot < 0 || slot >= int(n.materials.size())) slot = 0;
                 ReadShapes(node->GetMesh(), geometric, scale, layer, out, mesh);
                 if (node->GetMesh()->GetDeformerCount(FbxDeformer::eSkin)) skinned.push_back({node, geometric, int(out.meshes.size())});
                 n.mesh = int(out.meshes.size());
                 out.meshes.push_back(std::move(mesh));
+                if (!alone) read[key] = n.mesh;
             }
+            if (n.mesh < 0) n.materials.clear();
         } else if (attribute && attribute->GetAttributeType() == FbxNodeAttribute::eCamera) {
             FbxCamera* camera = node->GetCamera();
             n.camera = int(out.cameras.size());
@@ -943,6 +1021,16 @@ bool ImportFbx(const std::wstring& path, Scene& out, const ImportOptions& option
     for (const Skinned& s : skinned)
         ReadSkin(s.node->GetMesh(), s.geometric, scale, placed, out, out.meshes[size_t(s.mesh)], Wide(s.node->GetName()), notes);
     if (out.nodes.empty()) { error = L"the file holds no objects"; return false; }
+    for (const auto& instance : instances) {
+        const auto at = models.find(instance.second);
+        if (at == models.end()) continue;   // its model did not travel: the copies stay
+        int up = instance.first;
+        while (up >= 0 && up != at->second) up = out.nodes[size_t(up)].parent;
+        if (up == at->second) continue;
+        if (!SameAsModel(out, at->second, instance.first)) { notes.push_back(out.nodes[size_t(instance.first)].name + L": no longer like its model, imported as separate objects"); continue; }
+        out.nodes[size_t(instance.first)].instanceOf = at->second;
+        out.nodes[size_t(at->second)].model = true;
+    }
     if (options.materials && options.findTextures) AddTexturesBeside(path, out, notes);
     for (const Material& m : out.materials)
         for (int i = 0; i < MapCount; ++i)

@@ -95,6 +95,11 @@ struct Node {
     std::vector<int> materials;          // the mesh's material slots: indices into Scene::materials
     int camera = -1, light = -1;         // indices into Scene::cameras and Scene::lights
     bool joint = false;                  // part of a skeleton
+    // Instances. Several nodes may name one mesh. Softimage instances whole models: such a node lists a copy of the
+    // model's descendants as its own (marked `instanced`), for programs that know nothing of Softimage's kind.
+    bool model = false;                  // a model that instances in this scene copy
+    int instanceOf = -1;                 // the node of that model; -1: not an instance
+    bool instanced = false;              // shown by an instance: a copy of one of its model's descendants
     // Animation, one entry per frame of the scene; empty: the value above holds throughout.
     std::vector<double> track;           // 9 per frame: translation, rotation, scale
     std::vector<double> fieldOfView;     // a camera's

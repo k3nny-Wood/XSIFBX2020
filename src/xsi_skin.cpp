@@ -14,6 +14,7 @@
 #include <xsi_kinematics.h>
 #include <xsi_kinematicstate.h>
 #include <xsi_math.h>
+#include <xsi_model.h>
 #include <xsi_polygonmesh.h>
 #include <xsi_primitive.h>
 #include <xsi_statickinematicstate.h>
@@ -71,7 +72,7 @@ std::vector<ClusterProperty> ShapesOf(const X3DObject& object) {
 
 // The weight of a shape's clips in the mixer, frame by frame, and where it stands now. Softimage keeps these in the
 // mixer, which is reached through the scripting side.
-bool MixerWeights(const ClusterProperty& shape, const xf::Scene& scene, bool animation, xf::Shape& out) {
+bool MixerWeights(const ClusterProperty& shape, const X3DObject& object, const xf::Scene& scene, bool animation, xf::Shape& out) {
     const wchar_t* const code = LR"vbs(
 ' the clip that applies a shape, wherever the mixer nests it
 Function XfClipOf(xfHolder, xfShape, xfDepth)
@@ -92,13 +93,18 @@ Function XfClipOf(xfHolder, xfShape, xfDepth)
     Next
 End Function
 
-Function XfWeights(xfShape, xfFirst, xfLast)
+' a clip lives in the mixer of a model the mesh is in, or in the scene's
+Function XfWeights(xfShape, xfModels, xfFirst, xfLast)
     XfWeights = ""
     On Error Resume Next
-    Set xfMixer = Nothing
-    Set xfMixer = Application.Dictionary.GetObject("Mixer", False)
-    If xfMixer Is Nothing Then Exit Function
-    Set xfClip = XfClipOf(xfMixer, xfShape, 0)
+    Set xfClip = Nothing
+    For Each xfModel In Split(xfModels, "|")   ' the scene's entry is empty
+        Set xfMixer = Nothing
+        Set xfMixer = Application.Dictionary.GetObject(xfModel & "Mixer", False)
+        Err.Clear
+        If Not xfMixer Is Nothing Then Set xfClip = XfClipOf(xfMixer, xfShape, 0)
+        If Not xfClip Is Nothing Then Exit For
+    Next
     If xfClip Is Nothing Then Exit Function
     Set xfWeight = Application.Dictionary.GetObject(xfClip.FullName & ".actionclip.weight")
     XfWeights = CStr(xfWeight.Value)
@@ -109,6 +115,11 @@ End Function
 )vbs";
     CValueArray arguments;
     arguments.Add(CValue(shape.GetFullName()));
+    CString models;   // the models the mesh is in, nearest first, then the scene (which needs no prefix)
+    const ULONG root = Application().GetActiveSceneRoot().GetObjectID();
+    for (Model m = object.GetModel(); m.IsValid() && m.GetObjectID() != root; m = X3DObject(m.GetParent()).GetModel()) models += m.GetFullName() + L".|";
+    models += L"|";   // (an empty last entry: the scene's own mixer)
+    arguments.Add(CValue(models));
     arguments.Add(CValue(LONG(scene.firstFrame)));
     arguments.Add(CValue(LONG(animation ? scene.lastFrame : scene.firstFrame)));
     CValue result;
@@ -177,7 +188,7 @@ void ReadFromWorld(const X3DObject& object, const xf::Scene& scene, xf::Node& no
     if (!xf::Varies(node.track, 9)) node.track.clear();
 }
 
-void ReadDeformers(const X3DObject& object, const std::vector<X3DObject>& objects, xf::Scene& scene, xf::Mesh& mesh, bool animation, std::vector<std::wstring>& notes) {
+void ReadDeformers(const X3DObject& object, const std::vector<X3DObject>& objects, const std::vector<int>& context, int own, xf::Scene& scene, xf::Mesh& mesh, bool animation, std::vector<std::wstring>& notes) {
     const std::wstring who = object.GetName().GetWideString();
     const size_t vertices = mesh.positions.size() / 3;
 
@@ -199,7 +210,7 @@ void ReadDeformers(const X3DObject& object, const std::vector<X3DObject>& object
             shape.vertices.push_back(int(v));
             shape.offsets.push_back(float(x)); shape.offsets.push_back(float(y)); shape.offsets.push_back(float(z));
         }
-        MixerWeights(property, scene, animation && scene.Frames() > 1, shape);
+        MixerWeights(property, object, scene, animation && scene.Frames() > 1, shape);
         mesh.shapes.push_back(std::move(shape));
     }
 
@@ -215,8 +226,12 @@ void ReadDeformers(const X3DObject& object, const std::vector<X3DObject>& object
     for (LONG d = 0; d < deformers.GetCount(); ++d) {
         const X3DObject deformer(deformers[d]);
         int index = -1;
+        // an instance lists the same objects again: a mesh's skeleton is the one listed along with it
         for (size_t i = 0; i < objects.size(); ++i)
-            if (objects[i].GetObjectID() == deformer.GetObjectID()) { index = int(i); break; }
+            if (objects[i].GetObjectID() == deformer.GetObjectID() && (index < 0 || context[i] == own)) {
+                index = int(i);
+                if (context[i] == own) break;
+            }
         if (index < 0) { notes.push_back(who + L": the deformer " + deformer.GetName().GetWideString() + L" is not among the exported objects; select its skeleton too"); continue; }
         xf::Bone bone;
         bone.node = index;

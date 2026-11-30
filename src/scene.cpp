@@ -137,6 +137,7 @@ std::vector<std::wstring> Differences(const Scene& a, const Scene& b, double tol
         const std::wstring n = x.name;
         if (x.parent != y.parent) r.Add(n + L": parent " + std::to_wstring(x.parent) + L", then " + std::to_wstring(y.parent));
         if (x.rotationOrder != y.rotationOrder) r.Add(n + L": rotation order differs");
+        if (x.model != y.model || x.instanceOf != y.instanceOf || x.instanced != y.instanced) r.Add(n + L": the way it is instanced differs");
         if (x.softimageScaling != y.softimageScaling) r.Add(n + L": the way the parent's scale is passed on differs");
         r.Values(n + L" translation", std::vector<double>(x.translation, x.translation + 3), std::vector<double>(y.translation, y.translation + 3));
         r.Values(n + L" rotation", std::vector<double>(x.rotation, x.rotation + 3), std::vector<double>(y.rotation, y.rotation + 3));

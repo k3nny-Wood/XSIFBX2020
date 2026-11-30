@@ -1,6 +1,6 @@
 // Softimage add-on "XsiFbx": FBX import and export with Autodesk's current FBX SDK (docs/PLAN.md has the stages).
 //   XsiFbxExport(File, SelectionOnly, Ascii)   writes the selected objects and their children, or the whole scene
-//   XsiFbxImport(File)                         builds a file's objects under the scene root
+//   XsiFbxImport(File, ..., Instances)         builds a file's objects under the scene root
 //   XsiFbxCopy(File)                           development check: reads the selected objects, builds them again (through
 //                                              the file when one is named) and reports every difference
 #include <windows.h>
@@ -160,6 +160,7 @@ PLUGIN_EXPORT CStatus XsiFbxImport_Init(CRef& ref) {
     command.GetArguments().Add(L"Materials", true);
     command.GetArguments().Add(L"FindTextures", true);
     command.GetArguments().Add(L"Animation", true);
+    command.GetArguments().Add(L"Instances", true);
     return CStatus::OK;
 }
 
@@ -177,6 +178,7 @@ PLUGIN_EXPORT CStatus XsiFbxImport_Execute(CRef& ref) {
     options.materials = arguments.GetCount() < 2 || bool(arguments[1]);
     options.findTextures = arguments.GetCount() < 3 || bool(arguments[2]);
     options.animation = arguments.GetCount() < 4 || bool(arguments[3]);
+    options.instances = arguments.GetCount() < 5 || bool(arguments[4]);
     if (!xf::ImportFbx(path, scene, options, notes, error)) {
         Warn(notes);
         Log(L"import failed: " + error, siErrorMsg);

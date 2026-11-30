@@ -23,7 +23,7 @@ bool HasDeformers(const XSI::X3DObject& object);
 void ReadFromWorld(const XSI::X3DObject& object, const xf::Scene& scene, xf::Node& node, bool animation);
 
 // The mesh's envelope (bound pose and weights) and shape keys; `objects` holds one object per node of the scene.
-void ReadDeformers(const XSI::X3DObject& object, const std::vector<XSI::X3DObject>& objects, xf::Scene& scene, xf::Mesh& mesh, bool animation,
+void ReadDeformers(const XSI::X3DObject& object, const std::vector<XSI::X3DObject>& objects, const std::vector<int>& context, int own, xf::Scene& scene, xf::Mesh& mesh, bool animation,
                    std::vector<std::wstring>& notes);
 
 // Shapes and envelope onto a built mesh object; `created` holds one object per node.
