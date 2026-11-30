@@ -27,7 +27,7 @@ Application.NewScene , False
 Err.Clear
 Set vkRoot = Application.ActiveProject.ActiveScene.Root
 vkCount = Application.XsiFbxImport(vkText)
-Expect vkCount = 2, "two objects from the text file (" & vkCount & ")"
+Expect vkCount = 6, "the meshes, the camera rig and the light from the text file (" & vkCount & ")"
 Expect vkRoot.FindChild("second").ActivePrimitive.Geometry.Points.Count = vkPoints, "the sphere's points"
 Expect Abs(vkRoot.FindChild("first").posx.Value - 3) < 0.0001, "the cube's place"
 vkCount = Application.XsiFbxImport(vkOne)

@@ -13,6 +13,26 @@ struct Layer {   // values given per corner: a UV set (3 numbers) or a colour se
     std::vector<float> values;
 };
 
+// A 4 x 4 transform for column vectors: points are moved by M * p.
+struct Matrix {
+    double m[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+};
+
+struct Bone {   // a node that carries some of a mesh's vertices along
+    int node = -1;
+    std::vector<int> vertices;
+    std::vector<float> weights;          // 0 to 1, one per listed vertex
+    Matrix bind;                         // the node's world transform when it was bound
+};
+
+struct Shape {   // a shape key: where some vertices go at weight 1
+    std::wstring name;
+    std::vector<int> vertices;
+    std::vector<float> offsets;          // 3 per listed vertex, from the base shape, in the mesh's own space
+    double weight = 0.0;                 // 0 to 1
+    std::vector<double> track;           // per frame of the scene; empty: `weight` holds throughout
+};
+
 struct Mesh {
     std::vector<double> positions;       // 3 per vertex, in the node's own space
     std::vector<int> polygonSizes;
@@ -22,9 +42,46 @@ struct Mesh {
     std::vector<unsigned char> hard;     // 1 per corner: its edge is hard
     std::vector<float> creases;          // 1 per corner: its edge's crease value
     std::vector<Layer> uvs, colours;
+    std::vector<int> polygonMaterials;   // 1 per polygon: a slot of the node's materials; empty: all in slot 0
+    std::vector<double> vertexCreases;   // 1 per vertex, Softimage's 0 to 10; empty: none
+    // Skinning: the positions are then those of the bound pose, and `bind` the mesh's world transform at that moment.
+    std::vector<Bone> bones;
+    Matrix bind;
+    std::vector<Shape> shapes;
+};
+
+// What a material's picture files are used for.
+enum Map { MapBaseColour, MapMetallic, MapRoughness, MapGlossiness, MapSpecular, MapNormal, MapBump, MapDisplacement,
+           MapOpacity, MapEmission, MapOcclusion, MapTransmission, MapCount };
+extern const char* const kMapNames[MapCount];
+
+struct Material {
+    std::wstring name;
+    float colour[3] = {0.8f, 0.8f, 0.8f};
+    float emission[3] = {0, 0, 0};       // colour times strength
+    float metallic = 0.0f, roughness = 0.5f, specular = 0.5f, opacity = 1.0f, transmission = 0.0f, ior = 1.45f;
+    std::wstring maps[MapCount];         // full paths; empty: none
+    bool HasMaps() const { for (const std::wstring& m : maps) if (!m.empty()) return true; return false; }
 };
 
 enum class RotationOrder { XYZ, XZY, YXZ, YZX, ZXY, ZYX };   // as Softimage numbers them
+
+// Cameras and lights look along their node's -Z, Y up, as in Softimage.
+struct Camera {
+    bool orthographic = false;
+    double fieldOfView = 53.638;         // degrees, across the width
+    double aspect = 4.0 / 3.0;
+    double nearPlane = 0.1, farPlane = 32768.0;
+    double orthoHeight = 10.0;
+};
+
+enum class LightType { Point, Directional, Spot, Area };
+struct Light {
+    LightType type = LightType::Point;
+    float colour[3] = {1, 1, 1};
+    double intensity = 1.0;
+    double cone = 60.0;                  // degrees, a spot's whole angle
+};
 
 struct Node {
     std::wstring name;
@@ -35,13 +92,43 @@ struct Node {
     double scale[3] = {1, 1, 1};
     bool softimageScaling = true;       // the parent's scale reaches this node without shearing it
     int mesh = -1;                       // index into Scene::meshes; -1: a plain node
+    std::vector<int> materials;          // the mesh's material slots: indices into Scene::materials
+    int camera = -1, light = -1;         // indices into Scene::cameras and Scene::lights
+    bool joint = false;                  // part of a skeleton
+    // Animation, one entry per frame of the scene; empty: the value above holds throughout.
+    std::vector<double> track;           // 9 per frame: translation, rotation, scale
+    std::vector<double> fieldOfView;     // a camera's
+    std::vector<double> intensity;       // a light's
 };
 
 struct Scene {
     double centimetresPerUnit = 10.0;    // Softimage's unit
+    double frameRate = 30.0;
+    int firstFrame = 1, lastFrame = 1;   // the sampled range, when something is animated
+    std::vector<Camera> cameras;
+    std::vector<Light> lights;
+    int Frames() const { return lastFrame - firstFrame + 1; }
+    bool Animated() const {
+        for (const Node& n : nodes) if (!n.track.empty() || !n.fieldOfView.empty() || !n.intensity.empty()) return true;
+        for (const Mesh& m : meshes) for (const Shape& s : m.shapes) if (!s.track.empty()) return true;
+        return false;
+    }
     std::vector<Node> nodes;
     std::vector<Mesh> meshes;
+    std::vector<Material> materials;
 };
+
+Matrix operator*(const Matrix& a, const Matrix& b);
+Matrix Inverse(const Matrix& m);   // of a transform (bottom row 0 0 0 1)
+// Translation, rotation (degrees, in the given order) and scaling, applied scaling first.
+Matrix Compose(const double translation[3], const double rotation[3], RotationOrder order, const double scale[3]);
+// The same numbers back from a matrix; any shear is lost.
+void Decompose(const Matrix& m, RotationOrder order, double translation[3], double rotation[3], double scale[3]);
+
+// Brings each angle of a track within half a turn of the one before, so that curves do not jump by whole turns.
+void Unroll(std::vector<double>& track);
+// Whether a track holds more than one value per channel (`width` channels).
+bool Varies(const std::vector<double>& track, int width, double tolerance = 1e-6);
 
 // What differs between two scenes, one line each (at most `limit` lines); empty: they match within `tolerance`.
 std::vector<std::wstring> Differences(const Scene& a, const Scene& b, double tolerance = 1e-4, size_t limit = 20);

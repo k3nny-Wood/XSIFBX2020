@@ -1,0 +1,365 @@
+#include "xsi_materials.h"
+#include <windows.h>
+#include <xsi_application.h>
+#include <xsi_cluster.h>
+#include <xsi_color.h>
+#include <xsi_geometry.h>
+#include <xsi_imageclip2.h>
+#include <xsi_material.h>
+#include <xsi_parameter.h>
+#include <xsi_primitive.h>
+#include <xsi_shader.h>
+#include <algorithm>
+#include <cwctype>
+#include <sstream>
+
+using namespace XSI;
+
+namespace {
+
+std::wstring Lower(std::wstring s) {
+    for (wchar_t& c : s) c = wchar_t(towlower(c));
+    return s;
+}
+
+// ---- reading ----
+
+// The shader feeding a parameter (a connection comes from a shader's output).
+Shader SourceShader(const Parameter& p) {
+    if (!p.IsValid()) return Shader();
+    const CRef source = p.GetSource();
+    if (!source.IsValid()) return Shader();
+    Shader shader(source);
+    return shader.IsValid() ? shader : Shader(SIObject(source).GetParent());
+}
+
+Parameter Named(const CParameterRefArray& parameters, const wchar_t* name) {
+    for (LONG i = 0; i < parameters.GetCount(); ++i) {
+        const Parameter p(parameters[i]);
+        if (p.GetScriptName() == name) return p;
+    }
+    return Parameter();
+}
+
+Parameter Input(const Shader& shader, const wchar_t* name) { return shader.IsValid() ? Named(shader.GetParameters(), name) : Parameter(); }
+
+bool Is(const Shader& shader, const wchar_t* part) { return shader.IsValid() && Lower(shader.GetProgID().GetWideString()).find(part) != std::wstring::npos; }
+
+// The picture file at the far end of a connection, through whatever nodes lie between.
+std::wstring ClipFile(const CRef& source, int depth = 0) {
+    if (!source.IsValid() || depth > 8) return std::wstring();
+    ImageClip2 clip(source);
+    if (clip.IsValid()) return clip.GetFileName().GetWideString();
+    Shader shader(source);
+    if (!shader.IsValid()) shader = Shader(SIObject(source).GetParent());
+    if (!shader.IsValid()) return std::wstring();
+    const CParameterRefArray& parameters = shader.GetParameters();
+    for (LONG i = 0; i < parameters.GetCount(); ++i) {
+        const std::wstring found = ClipFile(Parameter(parameters[i]).GetSource(), depth + 1);
+        if (!found.empty()) return found;
+    }
+    return std::wstring();
+}
+
+std::wstring Picture(const Parameter& p) { return p.IsValid() ? ClipFile(p.GetSource()) : std::wstring(); }
+
+float Number(const Shader& shader, const wchar_t* name, float otherwise) {
+    const Parameter p = Input(shader, name);
+    return p.IsValid() ? float(double(p.GetValue())) : otherwise;
+}
+
+bool Colour(const Shader& shader, const wchar_t* name, float into[3]) {
+    const Parameter p = Input(shader, name);
+    if (!p.IsValid()) return false;
+    const CParameterRefArray& channels = p.GetParameters();
+    const Parameter r = Named(channels, L"red"), g = Named(channels, L"green"), b = Named(channels, L"blue");
+    if (!r.IsValid() || !g.IsValid() || !b.IsValid()) return false;
+    into[0] = float(double(r.GetValue())); into[1] = float(double(g.GetValue())); into[2] = float(double(b.GetValue()));
+    return true;
+}
+
+void ReadCycles(const Shader& surface, xf::Material& out) {
+    Colour(surface, L"BaseColor", out.colour);
+    out.metallic = Number(surface, L"Metallic", out.metallic);
+    out.roughness = Number(surface, L"Roughness", out.roughness);
+    out.specular = Number(surface, L"SpecularIORLevel", out.specular);
+    out.opacity = Number(surface, L"Alpha", out.opacity);
+    out.transmission = Number(surface, L"TransmissionWeight", out.transmission);
+    out.ior = Number(surface, L"IOR", out.ior);
+    float glow[3] = {0, 0, 0};
+    if (Colour(surface, L"EmissionColor", glow)) {
+        const float strength = Number(surface, L"EmissionStrength", 1.0f);
+        for (int i = 0; i < 3; ++i) out.emission[i] = glow[i] * strength;
+    }
+    const Shader base = SourceShader(Input(surface, L"BaseColor"));
+    if (Is(base, L"mixcolor")) {   // colour times ambient occlusion
+        out.maps[xf::MapBaseColour] = Picture(Input(base, L"A"));
+        out.maps[xf::MapOcclusion] = Picture(Input(base, L"B"));
+    } else {
+        out.maps[xf::MapBaseColour] = Picture(Input(surface, L"BaseColor"));
+    }
+    const Shader rough = SourceShader(Input(surface, L"Roughness"));
+    if (Is(rough, L"invert")) out.maps[xf::MapGlossiness] = Picture(Input(rough, L"Color"));
+    else out.maps[xf::MapRoughness] = Picture(Input(surface, L"Roughness"));
+    out.maps[xf::MapMetallic] = Picture(Input(surface, L"Metallic"));
+    out.maps[xf::MapSpecular] = Picture(Input(surface, L"SpecularIORLevel"));
+    out.maps[xf::MapOpacity] = Picture(Input(surface, L"Alpha"));
+    out.maps[xf::MapEmission] = Picture(Input(surface, L"EmissionColor"));
+    out.maps[xf::MapTransmission] = Picture(Input(surface, L"TransmissionWeight"));
+    Shader normal = SourceShader(Input(surface, L"Normal"));
+    if (Is(normal, L"bump")) {
+        out.maps[xf::MapBump] = Picture(Input(normal, L"Height"));
+        normal = SourceShader(Input(normal, L"Normal"));
+    }
+    if (Is(normal, L"normalmap")) out.maps[xf::MapNormal] = Picture(Input(normal, L"Color"));
+}
+
+// Softimage's own surfaces: colour, transparency and the pictures wired to them.
+void ReadClassic(const Shader& surface, xf::Material& out) {
+    if (!Colour(surface, L"diffuse", out.colour)) Colour(surface, L"color", out.colour);
+    out.maps[xf::MapBaseColour] = Picture(Input(surface, L"diffuse"));
+    if (out.maps[xf::MapBaseColour].empty()) out.maps[xf::MapBaseColour] = Picture(Input(surface, L"color"));
+    const Parameter used = Input(surface, L"transparency_inuse");
+    float transparency[3] = {0, 0, 0};
+    if ((!used.IsValid() || bool(used.GetValue())) && Colour(surface, L"transparency", transparency))
+        out.opacity = (std::max)(0.0f, 1.0f - (transparency[0] + transparency[1] + transparency[2]) / 3.0f);
+    const float shine = Number(surface, L"shiny", 0.0f);
+    if (shine > 0.0f) out.roughness = (std::max)(0.0f, 1.0f - std::sqrt((std::min)(shine, 100.0f) / 100.0f));
+}
+
+// ---- building ----
+
+std::wstring Quoted(const std::wstring& text) {
+    std::wstring out = L"\"";
+    for (wchar_t c : text) {
+        if (c == L'\r' || c == L'\n') continue;
+        out += c;
+        if (c == L'"') out += c;
+    }
+    return out + L"\"";
+}
+
+std::wstring Decimal(double v) {
+    std::wostringstream o;
+    o.imbue(std::locale::classic());
+    o << v;
+    return o.str();
+}
+
+// The material is made in the scene's library, so that no object is touched before it is complete.
+const wchar_t* const kMake = LR"vbs(
+Dim xfPath, xfCycles
+
+Function XfNode(xfKind, xfName)
+    Set XfNode = Application.CreateShaderFromProgID("CyclesShadersPlugin.Cycles" & xfKind & ".1.0", xfPath, xfName)
+End Function
+
+Sub XfWire(xfFrom, xfTo)
+    Application.SIConnectShaderToCnxPoint xfFrom, xfTo, False
+End Sub
+
+Sub XfColour(xfPort, xfR, xfG, xfB)
+    Application.SetValue xfPort & ".red", xfR
+    Application.SetValue xfPort & ".green", xfG
+    Application.SetValue xfPort & ".blue", xfB
+End Sub
+
+Function XfPicture(xfName, xfIsColour)
+    Set xfImage = XfNode("ImageTexture", "img_" & xfName)
+    Set xfClip = Application.SICreateImageClip2(xfMaps(xfName))
+    XfWire xfClip(0).FullName, xfImage.FullName & ".image"
+    If xfIsColour And LCase(Right(xfMaps(xfName), 4)) <> ".exr" Then
+        Application.SetValue xfImage.FullName & ".ColorSpace", "color"
+    Else
+        Application.SetValue xfImage.FullName & ".ColorSpace", "none"
+    End If
+    Set XfPicture = xfImage
+End Function
+
+Sub XfBuildCycles(xfSurface, xfOld)
+    XfWire xfSurface.FullName & ".outBSDF", xfPath & ".surface"
+    Application.DisconnectAndDeleteOrUnnestShaders xfOld, xfPath
+    xfPort = xfSurface.FullName & "."
+    XfColour xfPort & "BaseColor", xfRed, xfGreen, xfBlue
+    Application.SetValue xfPort & "Metallic", xfMetallic
+    Application.SetValue xfPort & "Roughness", xfRoughness
+    Application.SetValue xfPort & "SpecularIORLevel", xfSpecular
+    Application.SetValue xfPort & "Alpha", xfOpacity
+    Application.SetValue xfPort & "TransmissionWeight", xfTransmission
+    Application.SetValue xfPort & "IOR", xfIor
+    XfColour xfPort & "EmissionColor", xfGlowRed, xfGlowGreen, xfGlowBlue
+    Application.SetValue xfPort & "EmissionStrength", xfGlowStrength
+
+    If xfMaps.Exists("BaseColour") Then
+        Set xfColourNode = XfPicture("BaseColour", True)
+        If xfMaps.Exists("Occlusion") Then
+            Set xfMix = XfNode("MixColor", "cycMixColor")
+            Application.SetValue xfMix.FullName & ".Type", "Multiply"
+            Application.SetValue xfMix.FullName & ".Factor", 1
+            XfWire xfColourNode.FullName & ".outColor", xfMix.FullName & ".A"
+            XfWire XfPicture("Occlusion", False).FullName & ".outColor", xfMix.FullName & ".B"
+            XfWire xfMix.FullName & ".outResult", xfPort & "BaseColor"
+        Else
+            XfWire xfColourNode.FullName & ".outColor", xfPort & "BaseColor"
+        End If
+    End If
+    If xfMaps.Exists("Metallic") Then XfWire XfPicture("Metallic", False).FullName & ".outColor", xfPort & "Metallic"
+    If xfMaps.Exists("Roughness") Then
+        XfWire XfPicture("Roughness", False).FullName & ".outColor", xfPort & "Roughness"
+    ElseIf xfMaps.Exists("Glossiness") Then
+        Set xfInvert = XfNode("Invert", "cycInvert")
+        XfWire XfPicture("Glossiness", False).FullName & ".outColor", xfInvert.FullName & ".Color"
+        XfWire xfInvert.FullName & ".outColor", xfPort & "Roughness"
+    End If
+    If xfMaps.Exists("Specular") Then XfWire XfPicture("Specular", True).FullName & ".outColor", xfPort & "SpecularIORLevel"
+    If xfMaps.Exists("Opacity") Then XfWire XfPicture("Opacity", False).FullName & ".outColor", xfPort & "Alpha"
+    If xfMaps.Exists("Emission") Then
+        XfWire XfPicture("Emission", True).FullName & ".outColor", xfPort & "EmissionColor"
+    End If
+    If xfMaps.Exists("Transmission") Then XfWire XfPicture("Transmission", False).FullName & ".outColor", xfPort & "TransmissionWeight"
+    Set xfNormal = Nothing
+    If xfMaps.Exists("Normal") Then
+        Set xfNormal = XfNode("NormalMap", "cycNormalMap")
+        XfWire XfPicture("Normal", False).FullName & ".outColor", xfNormal.FullName & ".Color"
+    End If
+    If xfMaps.Exists("Bump") Then
+        Set xfBump = XfNode("Bump", "cycBump")
+        Application.SetValue xfBump.FullName & ".Strength", 0.1
+        XfWire XfPicture("Bump", False).FullName & ".outColor", xfBump.FullName & ".Height"
+        If Not xfNormal Is Nothing Then XfWire xfNormal.FullName & ".outNormal", xfBump.FullName & ".Normal"
+        XfWire xfBump.FullName & ".outNormal", xfPort & "Normal"
+    ElseIf Not xfNormal Is Nothing Then
+        XfWire xfNormal.FullName & ".outNormal", xfPort & "Normal"
+    End If
+    If xfMaps.Exists("Displacement") Then
+        Set xfHeight = XfNode("Displacement", "cycDisplacement")
+        Application.SetValue xfHeight.FullName & ".Midlevel", 0.5
+        Application.SetValue xfHeight.FullName & ".Scale", 0.1   ' 1 cm of relief
+        XfWire XfPicture("Displacement", False).FullName & ".outColor", xfHeight.FullName & ".Height"
+        XfWire xfHeight.FullName & ".outDisplacement", xfPath & ".displacement"
+    End If
+End Sub
+
+Sub XfBuildPhong(xfOld)
+    xfPhong = xfOld & "."
+    XfColour xfPhong & "diffuse", xfRed, xfGreen, xfBlue
+    XfColour xfPhong & "ambient", xfRed, xfGreen, xfBlue
+    If xfOpacity < 1 Then
+        Application.SetValue xfPhong & "transparency_inuse", True
+        XfColour xfPhong & "transparency", 1 - xfOpacity, 1 - xfOpacity, 1 - xfOpacity
+    End If
+    If xfMaps.Exists("BaseColour") Then
+        Set xfImage = Application.CreateShaderFromProgID("Softimage.txt2d-image-explicit.1.0", xfPath, "img_BaseColour")
+        Set xfClip = Application.SICreateImageClip2(xfMaps("BaseColour"))
+        XfWire xfClip(0).FullName, xfImage.FullName & ".tex"
+        XfWire xfImage.FullName, xfPhong & "diffuse"
+        XfWire xfImage.FullName, xfPhong & "ambient"
+    End If
+End Sub
+
+Function XfMake()
+    Set xfMaterial = Application.ActiveProject.ActiveScene.ActiveMaterialLibrary.CreateMaterial("Phong", xfName)
+    xfPath = xfMaterial.FullName
+    xfOld = xfMaterial.Shaders(0).FullName   ' the new material's own Phong shader, named as the material
+    Set xfSurface = Nothing
+    On Error Resume Next
+    Set xfSurface = XfNode("PrincipledBSDF", "cycPrincipledBSDF")
+    Err.Clear
+    On Error GoTo 0
+    If xfSurface Is Nothing Then
+        XfBuildPhong xfOld
+    Else
+        XfBuildCycles xfSurface, xfOld
+    End If
+    XfMake = xfPath
+End Function
+)vbs";
+
+}  // namespace
+
+int MaterialReader::Add(const CRef& reference, xf::Scene& scene) {
+    const Material material(reference);
+    if (!material.IsValid() || material.GetName() == L"Scene_Material") return -1;
+    const std::wstring key = material.GetFullName().GetWideString();
+    const auto at = known_.find(key);
+    if (at != known_.end()) return at->second;
+    xf::Material out;
+    out.name = material.GetName().GetWideString();
+    const Shader surface = SourceShader(Named(material.GetParameters(), L"surface"));
+    if (Is(surface, L"principledbsdf")) ReadCycles(surface, out);
+    else ReadClassic(surface, out);
+    Shader relief = SourceShader(Named(material.GetParameters(), L"displacement"));
+    if (!Is(relief, L"displacement")) {
+        const CRefArray all = material.GetAllShaders();
+        for (LONG i = 0; i < all.GetCount(); ++i) {
+            const Shader shader(all[i]);
+            if (Is(shader, L"cyclesdisplacement")) relief = shader;
+        }
+    }
+    if (Is(relief, L"displacement")) out.maps[xf::MapDisplacement] = Picture(Input(relief, L"Height"));
+    const int index = int(scene.materials.size());
+    scene.materials.push_back(std::move(out));
+    known_.emplace(key, index);
+    return index;
+}
+
+std::wstring MaterialBuilder::Make(int index, std::vector<std::wstring>& notes) {
+    if (index < 0 || size_t(index) >= scene_.materials.size()) return std::wstring();
+    if (!made_[size_t(index)].empty()) return made_[size_t(index)];
+    const xf::Material& m = scene_.materials[size_t(index)];
+    std::wstring name;   // Softimage names: letters, numbers and underscores
+    for (wchar_t c : m.name) name += iswalnum(c) && c < 128 ? c : L'_';
+    if (name.empty() || iswdigit(name[0])) name = L"Material_" + name;
+    const float glow = (std::max)((std::max)(m.emission[0], m.emission[1]), (std::max)(m.emission[2], 1.0f));
+    std::wostringstream o;
+    o << L"Dim xfMaps, xfName, xfRed, xfGreen, xfBlue, xfMetallic, xfRoughness, xfSpecular, xfOpacity, xfTransmission, xfIor, xfGlowRed, xfGlowGreen, xfGlowBlue, xfGlowStrength\n";
+    o << L"xfName = " << Quoted(name) << L"\n";
+    const std::pair<const wchar_t*, double> values[] = {
+        {L"xfRed", m.colour[0]}, {L"xfGreen", m.colour[1]}, {L"xfBlue", m.colour[2]}, {L"xfMetallic", m.metallic}, {L"xfRoughness", m.roughness},
+        {L"xfSpecular", m.specular}, {L"xfOpacity", m.opacity}, {L"xfTransmission", m.transmission}, {L"xfIor", m.ior},
+        {L"xfGlowRed", m.emission[0] / glow}, {L"xfGlowGreen", m.emission[1] / glow}, {L"xfGlowBlue", m.emission[2] / glow}, {L"xfGlowStrength", glow}};
+    for (const auto& v : values) o << v.first << L" = " << Decimal(v.second) << L"\n";
+    o << L"Set xfMaps = CreateObject(\"Scripting.Dictionary\")\n";
+    for (int i = 0; i < xf::MapCount; ++i) {
+        if (m.maps[i].empty() || GetFileAttributesW(m.maps[i].c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        const std::string key = xf::kMapNames[i];
+        o << L"xfMaps.Add " << Quoted(std::wstring(key.begin(), key.end())) << L", " << Quoted(m.maps[i]) << L"\n";
+    }
+    const std::wstring code = o.str() + kMake;
+    CValueArray arguments;
+    CValue result;
+    if (Application().ExecuteScriptProcedure(CString(code.c_str()), L"VBScript", L"XfMake", arguments, result) != CStatus::OK) {
+        notes.push_back(m.name + L": the material could not be made (see the error above)");
+        return std::wstring();
+    }
+    made_[size_t(index)] = CString(result).GetWideString();
+    return made_[size_t(index)];
+}
+
+void MaterialBuilder::Assign(X3DObject& object, const xf::Node& node, const xf::Mesh& mesh, std::vector<std::wstring>& notes) {
+    auto assign = [&](const std::wstring& material, const CString& target) {
+        CValueArray arguments;
+        arguments.Add(CValue(CString(material.c_str()) + L"," + target));
+        CValue unused;
+        if (Application().ExecuteCommand(L"AssignMaterial", arguments, unused) != CStatus::OK) notes.push_back(node.name + L": a material could not be assigned");
+    };
+    for (size_t slot = 0; slot < node.materials.size(); ++slot) {
+        if (slot > 0) {
+            std::vector<LONG> polygons;
+            for (size_t p = 0; p < mesh.polygonMaterials.size(); ++p) if (mesh.polygonMaterials[p] == int(slot)) polygons.push_back(LONG(p));
+            if (polygons.empty()) continue;
+            const std::wstring material = Make(node.materials[slot], notes);
+            if (material.empty()) continue;
+            CLongArray indices(LONG(polygons.size()));
+            for (size_t i = 0; i < polygons.size(); ++i) indices[LONG(i)] = polygons[i];
+            Geometry geometry = object.GetActivePrimitive().GetGeometry();
+            Cluster cluster;
+            const bool added = geometry.AddCluster(siPolygonCluster, scene_.materials[size_t(node.materials[slot])].name.c_str(), indices, cluster) == CStatus::OK;
+            if (added) assign(material, cluster.GetFullName());
+            else notes.push_back(node.name + L": a polygon cluster for a material could not be made");
+        } else {
+            const std::wstring material = Make(node.materials[slot], notes);
+            if (!material.empty()) assign(material, object.GetFullName());
+        }
+    }
+}

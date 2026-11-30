@@ -1,4 +1,7 @@
 #include "xsi_scene.h"
+#include "xsi_materials.h"
+#include "xsi_extras.h"
+#include "xsi_skin.h"
 #include <xsi_application.h>
 #include <xsi_clusterproperty.h>
 #include <xsi_clusterpropertybuilder.h>
@@ -70,10 +73,13 @@ bool LoadUserNormals(const CGeometryAccessor& acc) {
     return stored.GetCount() > 0;
 }
 
-bool ReadMesh(const X3DObject& object, xf::Mesh& out, std::vector<std::wstring>& notes) {
-    const PolygonMesh mesh(object.GetActivePrimitive().GetGeometry(DBL_MAX, siConstructionModeSecondaryShape));
+bool ReadMesh(const X3DObject& object, xf::Mesh& out, MaterialReader& materials, xf::Scene& scene, std::vector<int>& slots, std::vector<std::wstring>& notes) {
+    // a skinned or shaped mesh is read as it is modelled: the envelope and the shapes travel beside it
+    const siConstructionMode mode = HasDeformers(object) ? siConstructionModeModeling : siConstructionModeSecondaryShape;
+    const EnvelopeOff unbound(object);
+    const PolygonMesh mesh(object.GetActivePrimitive().GetGeometry(DBL_MAX, mode));
     if (!mesh.IsValid()) return false;
-    const CGeometryAccessor acc = mesh.GetGeometryAccessor(siConstructionModeSecondaryShape, siCatmullClark, 0);
+    const CGeometryAccessor acc = mesh.GetGeometryAccessor(mode, siCatmullClark, 0);
 
     out.userNormals = LoadUserNormals(acc);
 
@@ -121,8 +127,36 @@ bool ReadMesh(const X3DObject& object, xf::Mesh& out, std::vector<std::wstring>&
             else notes.push_back(Text(object.GetName()) + L": " + ShortName(property) + L" does not cover the whole mesh, left out");
         }
     };
+    CFloatArray pointCreases;
+    acc.GetVertexCreaseValues(pointCreases);
+    for (LONG i = 0; i < pointCreases.GetCount(); ++i)
+        if (pointCreases[i] != 0.0f) {
+            out.vertexCreases.assign(pointCreases.GetCount(), 0.0);
+            for (LONG k = 0; k < pointCreases.GetCount(); ++k) out.vertexCreases[size_t(k)] = pointCreases[k];
+            break;
+        }
     layers(acc.GetUVs(), 3, out.uvs);
     layers(acc.GetVertexColors(), 4, out.colours);
+
+    CLongArray used;
+    acc.GetPolygonMaterialIndices(used);
+    const CRefArray mine = acc.GetMaterials();
+    std::vector<int> slotOf(size_t(mine.GetCount()), -1);
+    if (used.GetCount() == sizes.GetCount()) {
+        out.polygonMaterials.assign(size_t(used.GetCount()), 0);
+        for (LONG p = 0; p < used.GetCount(); ++p) {
+            const LONG m = used[p];
+            if (m < 0 || m >= mine.GetCount()) continue;
+            if (slotOf[size_t(m)] < 0) {
+                const int index = materials.Add(mine[m], scene);
+                if (index < 0) continue;   // the scene's default material is not one of the object's
+                slotOf[size_t(m)] = int(slots.size());
+                slots.push_back(index);
+            }
+            out.polygonMaterials[size_t(p)] = slotOf[size_t(m)];
+        }
+    }
+    if (slots.size() < 2) out.polygonMaterials.clear();
     return true;
 }
 
@@ -160,6 +194,8 @@ bool BuildMesh(const xf::Mesh& in, const CString& name, X3DObject& parent, X3DOb
             if (hard && in.hard[size_t(c)]) builder.SetHardEdge(p, k, true);
             if (creased && in.creases[size_t(c)] != 0.0f) builder.SetEdgeCreaseValue(p, k, in.creases[size_t(c)]);
         }
+    for (LONG v = 0; v < vertices && in.vertexCreases.size() == size_t(vertices); ++v)
+        if (in.vertexCreases[size_t(v)] != 0.0) builder.SetVertexCreaseValue(v, float(in.vertexCreases[size_t(v)]));
     const CMeshBuilder::CErrorDescriptor result = builder.Build(false);
     if (result != CStatus::OK) { notes.push_back(who + L": " + Text(result.GetDescription())); return false; }
 
@@ -215,8 +251,11 @@ bool BuildMesh(const xf::Mesh& in, const CString& name, X3DObject& parent, X3DOb
 
 }  // namespace
 
-void ReadScene(const std::vector<X3DObject>& roots, xf::Scene& scene, std::vector<std::wstring>& notes) {
+void ReadScene(const std::vector<X3DObject>& roots, xf::Scene& scene, std::vector<std::wstring>& notes, bool animation) {
+    ReadTimeline(scene);
     std::set<ULONG> seen;
+    std::vector<X3DObject> objects;
+    MaterialReader materials;
     struct Item { X3DObject object; int parent; };
     std::vector<Item> stack;
     for (size_t i = roots.size(); i-- > 0;) stack.push_back({roots[i], -1});
@@ -230,12 +269,19 @@ void ReadScene(const std::vector<X3DObject>& roots, xf::Scene& scene, std::vecto
         node.parent = item.parent;
         ReadTransform(item.object, node);
         const CString type = item.object.GetType();
+        node.joint = type == L"root" || type == L"bone" || type == L"eff";
         if (type == L"polymsh") {
             xf::Mesh mesh;
-            if (ReadMesh(item.object, mesh, notes)) { node.mesh = int(scene.meshes.size()); scene.meshes.push_back(std::move(mesh)); }
-        } else if (type != L"null" && type != L"#model") {
+            if (ReadMesh(item.object, mesh, materials, scene, node.materials, notes)) { node.mesh = int(scene.meshes.size()); scene.meshes.push_back(std::move(mesh)); }
+        } else if (type == L"camera") {
+            ReadCameraObject(item.object, scene, node);
+        } else if (type == L"light") {
+            ReadLightObject(item.object, scene, node);
+        } else if (type != L"null" && type != L"#model" && type != L"CameraRoot" && type != L"CameraInterest" && !node.joint) {
             notes.push_back(node.name + L": a " + Text(type) + L" is passed on as a plain node");
         }
+        if (animation) SampleObject(item.object, scene, node);
+        objects.push_back(item.object);
         const int index = int(scene.nodes.size());
         scene.nodes.push_back(std::move(node));
         const CRefArray children = item.object.GetChildren();
@@ -244,11 +290,17 @@ void ReadScene(const std::vector<X3DObject>& roots, xf::Scene& scene, std::vecto
             if (child.IsValid()) stack.push_back({child, index});
         }
     }
+    // once every node is known: chains and neutral poses from world transforms, then envelopes and shapes
+    for (size_t i = 0; i < scene.nodes.size(); ++i) ReadFromWorld(objects[i], scene, scene.nodes[i], animation);
+    for (size_t i = 0; i < scene.nodes.size(); ++i)
+        if (scene.nodes[i].mesh >= 0) ReadDeformers(objects[i], objects, scene, scene.meshes[size_t(scene.nodes[i].mesh)], animation, notes);
 }
 
 bool BuildScene(const xf::Scene& scene, X3DObject parent, std::vector<X3DObject>& created, std::vector<std::wstring>& notes) {
     created.assign(scene.nodes.size(), X3DObject());
     bool all = true;
+    if (scene.Animated()) WriteTimeline(scene);   // first: keys are placed by the frame rate in force
+    MaterialBuilder materials(scene);
     for (size_t i = 0; i < scene.nodes.size(); ++i) {
         const xf::Node& node = scene.nodes[i];
         X3DObject under = node.parent >= 0 && size_t(node.parent) < i ? created[size_t(node.parent)] : parent;
@@ -257,9 +309,13 @@ bool BuildScene(const xf::Scene& scene, X3DObject parent, std::vector<X3DObject>
         X3DObject object;
         bool made = false;
         if (node.mesh >= 0 && size_t(node.mesh) < scene.meshes.size()) {
-            made = BuildMesh(scene.meshes[size_t(node.mesh)], name, under, object, notes);
+            const xf::Mesh& mesh = scene.meshes[size_t(node.mesh)];
+            made = BuildMesh(mesh, name, under, object, notes);
             all = all && made;
+            if (made && !node.materials.empty()) materials.Assign(object, node, mesh, notes);
         }
+        if (!made && node.camera >= 0) made = MakeCamera(scene.cameras[size_t(node.camera)], name, under, object);
+        if (!made && node.light >= 0) made = MakeLight(scene.lights[size_t(node.light)], name, under, object);
         if (!made) {
             Null null;
             if (under.AddNull(name, null) != CStatus::OK) { notes.push_back(node.name + L": could not be made"); all = false; continue; }
@@ -268,5 +324,11 @@ bool BuildScene(const xf::Scene& scene, X3DObject parent, std::vector<X3DObject>
         WriteTransform(node, object);
         created[i] = object;
     }
+    // envelopes bind in the file's bound pose, so they come before the animation moves anything
+    for (size_t k = 0; k < scene.nodes.size(); ++k)
+        if (scene.nodes[k].mesh >= 0 && created[k].IsValid())
+            BuildDeformers(scene, scene.nodes[k], scene.meshes[size_t(scene.nodes[k].mesh)], created, created[k], notes);
+    for (size_t k = 0; k < scene.nodes.size(); ++k)
+        if (created[k].IsValid()) WriteAnimationOf(scene.nodes[k], scene, created[k], notes);
     return all;
 }

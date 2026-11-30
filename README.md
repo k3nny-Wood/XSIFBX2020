@@ -16,35 +16,68 @@ The add-on is written to `workgroup\Addons\XsiFbx`. In Softimage, connect the `w
 ## Use
 
 - **File > Export > FBX 2020 (XsiFbx)...** writes the selected objects and their children; with nothing selected, every
-  mesh, null and model under the scene root.
+  mesh, null, model, camera and light under the scene root.
 - **File > Import > FBX 2020 (XsiFbx)...** builds the file's objects under the scene root.
-- Scripting: `Application.XsiFbxExport File, SelectionOnly, Ascii` and `Application.XsiFbxImport File`.
+- Scripting:
+  - `Application.XsiFbxExport File, SelectionOnly, Ascii, EmbedTextures, Animation`
+  - `Application.XsiFbxImport File, Materials, FindTextures, Animation`
 
 Files are written Y up, in centimetres, as binary FBX 2020 (or text). Import reads whatever the SDK reads and converts
 other up axes and units: a Softimage unit counts as 10 cm.
 
-## What is carried (stage 1)
+## What is carried
 
+**Objects and meshes**
 - Hierarchy, names, translation, rotation with its order, scaling, and Softimage's way of passing a parent's scale on.
-- Polygon meshes with any number of sides, UV sets, vertex colour sets, hard edges, edge creases (Softimage's 0 to 10 is
-  the file's 0 to 1), normals. Imported normals become user normals; a mesh Softimage exported without user normals comes
-  back without them.
-- 3ds Max smoothing groups become hard edges.
+- Polygon meshes with any number of sides, UV sets, vertex colour sets (kept in floating point), hard edges, edge
+  creases (Softimage's 0 to 10 is the file's 0 to 1), normals. Imported normals become user normals; a mesh Softimage
+  exported without user normals comes back without them. 3ds Max smoothing groups become hard edges.
+
+**Materials and textures**
+- Import makes a Cycles **Principled BSDF** per material when the Sycles add-on is installed, otherwise a Phong with
+  colour, transparency and the colour picture. Several materials on one mesh go on polygon clusters.
+- Colour, metalness, roughness or glossiness, specular, normal, bump, displacement (1 cm of relief), opacity,
+  emission, ambient occlusion and transmission pictures.
+- **Megascans files** carry no textures: pictures lying beside the file (or one folder up from a `Var` folder) and
+  named after the asset are put on its materials, matching the mesh's level of detail.
+- Export reads Cycles Principled materials with their pictures, and colour, transparency and pictures of Softimage's
+  own surfaces. Pictures are referenced by path, or embedded on request.
+
+**Cameras, lights and animation**
+- Cameras (lens, picture shape, clipping, orthographic), point, directional, spot and area lights (colour, strength,
+  cone), facing as in Softimage.
+- Whatever moves over the playback range (curves, constraints, chains) is sampled on every frame and imported as
+  curves with a key per frame. Camera lens and light strength animation too. Import sets the playback range and rate.
+
+**Characters**
+- Skeletons: chains and joint hierarchies export as bones; bones import as nulls.
+- Envelopes: weights and the bound pose, both ways. Select the skeleton along with the mesh when exporting a selection.
+- Shape keys with their weights and weight animation (applied through the animation mixer on import).
+- Neutral poses (exported as the transform they add up to) and vertex creases.
 
 ## Limits
 
-- Materials, textures, cameras, lights, skeletons, envelopes, shapes and animation are not carried yet (see
-  `docs/PLAN.md`). Cameras, lights, bones and curves come through as plain nulls.
-- Meshes are written as they are shown, deformations included, without geometry subdivision.
+- Chains arrive as nulls moved by keys: the solver, constraints, expressions and rig controls are not carried.
+- One envelope per mesh. Dual quaternion skinning comes in as default blending. In-between shapes are left out, and only
+  shapes relative to the object are read correctly on export.
+- Meshes without envelope or shapes are written as they are shown, deformations included, without geometry subdivision.
+- Only a file's first animation take is imported. Material, visibility and other parameter animation is not carried.
 - A node with pivots, offsets or pre/post rotation is imported as the transform they add up to.
-- Neutral poses are not handled: export writes the local values Softimage shows.
-- Instances of one mesh become separate meshes. Vertex creases are not carried.
-- Undo may not remove an imported mesh completely: delete the objects instead.
+- Instances of one mesh become separate meshes. Softimage model instances are not carried.
+- Light strength is the file's number divided by 100; programs differ widely in what a strength means.
+- Texture tiling and offsets, and per-picture UV sets, are not carried.
+- Blender's newer FBX importer ignores metalness pictures in files Blender did not write.
+- Undo may not remove everything an import made: delete the objects instead.
 - In Softimage's script object model a polygon node's normal leaves user normals out.
+- Importing adds materials, which can set off a freeze in Softimage 2015's render core; the XsiVulkanViewport add-on
+  contains a workaround.
 
 ## Tests
 
     python tools\xsitest.py test\roundtrip.vbs     scene -> file -> scene inside Softimage
+    python tools\xsitest.py test\materials.vbs     materials and pictures through a file
+    python tools\xsitest.py test\animation.vbs     cameras, lights, constraints and curves through a file
+    python tools\xsitest.py test\characters.vbs    envelopes, chains, shapes, neutral poses through a file
     python tools\xsitest.py test\files.vbs         the commands, text files, file names, unreadable files
     python test\interop_blender.py                 Blender -> Softimage -> Blender (set BLENDER if not 5.2)
 

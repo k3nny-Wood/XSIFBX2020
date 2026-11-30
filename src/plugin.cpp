@@ -112,6 +112,8 @@ PLUGIN_EXPORT CStatus XsiFbxExport_Init(CRef& ref) {
     Command command = context.GetSource();
     command.GetArguments().Add(L"SelectionOnly", true);
     command.GetArguments().Add(L"Ascii", false);
+    command.GetArguments().Add(L"EmbedTextures", false);
+    command.GetArguments().Add(L"Animation", true);
     return CStatus::OK;
 }
 
@@ -123,6 +125,7 @@ PLUGIN_EXPORT CStatus XsiFbxExport_Execute(CRef& ref) {
     const bool selectionOnly = arguments.GetCount() < 2 || bool(arguments[1]);
     xf::ExportOptions options;
     options.ascii = arguments.GetCount() > 2 && bool(arguments[2]);
+    options.embedTextures = arguments.GetCount() > 3 && bool(arguments[3]);
 
     std::vector<X3DObject> roots = selectionOnly ? Selected() : std::vector<X3DObject>();
     if (roots.empty()) {   // nothing selected, or the whole scene asked for: everything but the camera and light rigs XSI makes
@@ -131,7 +134,7 @@ PLUGIN_EXPORT CStatus XsiFbxExport_Execute(CRef& ref) {
             const X3DObject child(children[i]);
             if (!child.IsValid()) continue;
             const CString type = child.GetType();
-            if (type == L"polymsh" || type == L"null" || type == L"#model") roots.push_back(child);
+            if (type == L"polymsh" || type == L"null" || type == L"#model" || type == L"camera" || type == L"light" || type == L"CameraRoot") roots.push_back(child);
         }
     }
     if (roots.empty()) { Log(L"nothing to export", siWarningMsg); return CStatus::OK; }
@@ -140,7 +143,7 @@ PLUGIN_EXPORT CStatus XsiFbxExport_Execute(CRef& ref) {
 
     std::vector<std::wstring> notes;
     xf::Scene scene;
-    ReadScene(roots, scene, notes);
+    ReadScene(roots, scene, notes, arguments.GetCount() < 5 || bool(arguments[4]));
     std::wstring error;
     const bool ok = xf::ExportFbx(path, scene, options, notes, error);
     Warn(notes);
@@ -150,7 +153,15 @@ PLUGIN_EXPORT CStatus XsiFbxExport_Execute(CRef& ref) {
     return CStatus::OK;
 }
 
-PLUGIN_EXPORT CStatus XsiFbxImport_Init(CRef& ref) { return Define(ref, L"Import an FBX file"); }
+PLUGIN_EXPORT CStatus XsiFbxImport_Init(CRef& ref) {
+    Define(ref, L"Import an FBX file");
+    Context context(ref);
+    Command command = context.GetSource();
+    command.GetArguments().Add(L"Materials", true);
+    command.GetArguments().Add(L"FindTextures", true);
+    command.GetArguments().Add(L"Animation", true);
+    return CStatus::OK;
+}
 
 // Returns the number of objects made; -1: the file could not be read.
 PLUGIN_EXPORT CStatus XsiFbxImport_Execute(CRef& ref) {
@@ -161,7 +172,12 @@ PLUGIN_EXPORT CStatus XsiFbxImport_Execute(CRef& ref) {
     std::vector<std::wstring> notes;
     xf::Scene scene;
     std::wstring error;
-    if (!xf::ImportFbx(path, scene, notes, error)) {
+    const CValueArray arguments = context.GetAttribute(L"Arguments");
+    xf::ImportOptions options;
+    options.materials = arguments.GetCount() < 2 || bool(arguments[1]);
+    options.findTextures = arguments.GetCount() < 3 || bool(arguments[2]);
+    options.animation = arguments.GetCount() < 4 || bool(arguments[3]);
+    if (!xf::ImportFbx(path, scene, options, notes, error)) {
         Warn(notes);
         Log(L"import failed: " + error, siErrorMsg);
         return CStatus::OK;
@@ -189,7 +205,9 @@ PLUGIN_EXPORT CStatus XsiFbxCopy_Execute(CRef& ref) {
     ReadScene(roots, read, notes);
     if (file.Length() > 0) {
         std::wstring error;
-        if (!xf::ExportFbx(file.GetWideString(), read, xf::ExportOptions(), notes, error) || !xf::ImportFbx(file.GetWideString(), built, notes, error)) {
+        xf::ImportOptions asWritten;
+        asWritten.findTextures = false;
+        if (!xf::ExportFbx(file.GetWideString(), read, xf::ExportOptions(), notes, error) || !xf::ImportFbx(file.GetWideString(), built, asWritten, notes, error)) {
             Warn(notes);
             Log(L"the file step failed: " + error, siErrorMsg);
             return CStatus::OK;
