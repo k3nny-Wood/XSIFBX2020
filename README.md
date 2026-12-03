@@ -75,6 +75,14 @@ become Softimage units (1 m = 10 units).
   slot per primitive; vertices at the same place are joined, normals and UVs stay per corner; a primitive without normals
   is flat shaded), two UV sets, vertex colours, strips and fans, sparse accessors, cameras, KHR_lights_punctual lights
   (strengths are taken as given, not converted from candela or lux).
+- **Skins:** a skinned mesh becomes an envelope on the joint nodes (up to 8 influences per vertex, weights normalised), bound in
+  the pose the file's inverse bind matrices give. Like glTF, the mesh node's own transform does not move a skinned mesh: its
+  points are stored in the node's space so that the result looks as in the file.
+- **Morph targets** become shape keys (names from `extras.targetNames`) with the weights of the mesh or node; their weight
+  animation comes through the animation mixer. Position offsets only: normal and tangent targets are not read.
+- **Animation:** the first animation of the file (translation, rotation, scale and morph weights; step, linear and cubic
+  spline interpolation) is sampled at 30 frames a second, one key per frame, and the playback range is set to it. Only
+  the first animation is imported (the rest are reported).
 - **Materials** (the **Materials** type on the options page, default Vulkan PBR):
   - **Vulkan PBR** builds the node of the XsiVulkanViewport add-on with glTF's inputs: base colour picture, the packed
     occlusion/roughness/metallic picture, normal picture and scale, occlusion picture and strength, emissive picture, colour
@@ -84,9 +92,9 @@ become Softimage units (1 m = 10 units).
     occlusion pictures); the packed roughness/metallic picture needs the Vulkan type.
 - **Pictures** held inside the file are written to a `<file>_textures` folder beside it (Softimage needs files); other
   pictures are found by their path relative to the file. WebP and KTX2 pictures are not readable by Softimage and are noted.
-- **Not carried yet:** skins, morph targets, animation (each is noted), Draco and meshopt compression (the import stops),
-  texture transforms, material variants, other material extensions (noted), point and line primitives, second UV sets
-  for pictures.
+- **Not carried:** Draco and meshopt compression (the import stops), texture transforms, material variants, other
+  material extensions (noted), point and line primitives, second UV sets for pictures, animation of cameras, lights and
+  materials (KHR_animation_pointer), animations after the first.
 
 ## Limits
 

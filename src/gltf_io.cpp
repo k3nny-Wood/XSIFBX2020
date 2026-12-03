@@ -533,30 +533,65 @@ struct Importer {
         }
     };
 
-    std::vector<int> meshOut;                        // glTF mesh -> out.meshes (-2: not made yet, -1: failed)
+    std::vector<int> meshOut;                        // glTF mesh -> out.meshes, for the meshes that can be shared (-2: not made yet, -1: failed)
     std::vector<std::vector<int>> meshMaterials;     // glTF mesh -> the materials of its slots
 
-    int MeshOf(int index) {
-        if (meshOut.size() <= size_t(index)) { meshOut.resize(size_t(index) + 1, -2); meshMaterials.resize(size_t(index) + 1); }
-        if (meshOut[size_t(index)] != -2) return meshOut[size_t(index)];
+    bool HasTargets(int index) {
         const Json* list = root.Get("meshes");
         const Json* g = list ? list->At(size_t(index)) : nullptr;
         const Json* primitives = g ? g->Get("primitives") : nullptr;
-        if (!primitives) return meshOut[size_t(index)] = -1;
+        if (primitives) for (const Json& p : primitives->list) if (p.Has("targets")) return true;
+        return false;
+    }
+
+    // A mesh shared by nodes: skinned or morphed ones are built for their own node (BuildMesh).
+    int MeshOf(int index) {
+        if (meshOut.size() <= size_t(index)) { meshOut.resize(size_t(index) + 1, -2); meshMaterials.resize(size_t(index) + 1); }
+        if (meshOut[size_t(index)] != -2) return meshOut[size_t(index)];
+        return meshOut[size_t(index)] = BuildMesh(index, -1, nullptr, nullptr, meshMaterials[size_t(index)]);
+    }
+
+    // `skin` >= 0: the mesh is skinned by it; `world` is then its node's world transform, which the glTF skinning ignores, and the
+    // positions are given in the node's own space so that the node's transform carries them to where the file puts them.
+    // `nodeWeights`: the node's morph target weights, if it has its own.
+    int BuildMesh(int index, int skin, const Matrix* world, const std::vector<double>* nodeWeights, std::vector<int>& slots) {
+        const Json* list = root.Get("meshes");
+        const Json* g = list ? list->At(size_t(index)) : nullptr;
+        const Json* primitives = g ? g->Get("primitives") : nullptr;
+        if (!primitives) return -1;
         Mesh mesh;
+        Matrix inverse;
+        if (world) { inverse = Inverse(*world); mesh.bind = *world; }
+        auto place = [&](const double p[3], double q[3]) {   // a point of the file's space into the node's
+            for (int r = 0; r < 3; ++r) q[r] = inverse.m[r][0] * p[0] + inverse.m[r][1] * p[1] + inverse.m[r][2] * p[2] + inverse.m[r][3];
+        };
+        auto turn = [&](const double d[3], double q[3]) {   // a direction (a morph offset)
+            for (int r = 0; r < 3; ++r) q[r] = inverse.m[r][0] * d[0] + inverse.m[r][1] * d[1] + inverse.m[r][2] * d[2];
+        };
+        auto turnNormal = [&](const double n[3], double q[3]) {   // normals follow the transpose of the node's matrix
+            if (!world) { q[0] = n[0]; q[1] = n[1]; q[2] = n[2]; return; }
+            for (int r = 0; r < 3; ++r) q[r] = world->m[0][r] * n[0] + world->m[1][r] * n[1] + world->m[2][r] * n[2];
+            const double l = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
+            if (l > 0) for (int r = 0; r < 3; ++r) q[r] /= l;
+        };
         std::unordered_map<Key, int, KeyHash> welded;
         std::map<int, int> slotOf;   // material (glTF index, -1 none) -> slot
-        std::vector<int> slots;
         bool anyUv1 = false, anyColour = false;
-        struct Part { std::vector<int> vertices; std::vector<uint32_t> triangles; std::vector<double> normals, uv0, uv1, colour; int cw = 0; bool hasNormal = false; bool hasUv0 = false, hasUv1 = false; int slot = 0; };
+        struct Part {
+            std::vector<int> vertices; std::vector<uint32_t> triangles;
+            std::vector<double> normals, uv0, uv1, colour, joints, weights, joints1, weights1;
+            std::vector<std::vector<double>> targets;
+            int cw = 0, slot = 0;
+            bool hasNormal = false, hasUv0 = false, hasUv1 = false;
+        };
         std::vector<Part> parts;
+        slots.clear();
         for (size_t pi = 0; pi < primitives->Size(); ++pi) {
             const Json& prim = primitives->list[pi];
             const Json* attributes = prim.Get("attributes");
             const int mode = prim.Int("mode", 4);
             if (!attributes || !attributes->Has("POSITION")) continue;
             if (mode < 4) { Tell("points and lines are not imported (mesh " + std::to_string(index) + ")"); continue; }
-            if (prim.Has("targets")) Tell("morph targets are not imported yet");
             if (const Json* ext = prim.Get("extensions")) {
                 if (ext->Has("KHR_draco_mesh_compression")) { Tell("a Draco compressed mesh was left out"); continue; }
                 if (ext->Has("KHR_materials_variants")) Tell("material variants are not carried: the default material is used");
@@ -581,7 +616,28 @@ struct Importer {
             if (!hasColour) part.colour.clear();
             anyUv1 = anyUv1 || part.hasUv1;
             anyColour = anyColour || hasColour;
-            if (attributes->Has("JOINTS_0")) Tell("skins are not imported yet: the mesh is shown in its bind pose");
+            if (skin >= 0) {
+                bool a = false, b = false, c = false, d = false;
+                std::vector<double> j0, w0, j1, w1;
+                auto section = [&](const char* name, std::vector<double>& values, bool& present) {
+                    present = false;
+                    int w = 0;
+                    size_t n = 0;
+                    if (attributes->Has(name) && Read(attributes->Int(name, -1), values, w, n) && n == count && w == 4) present = true;
+                };
+                section("JOINTS_0", j0, a); section("WEIGHTS_0", w0, b); section("JOINTS_1", j1, c); section("WEIGHTS_1", w1, d);
+                if (a && b) { part.joints = std::move(j0); part.weights = std::move(w0); }
+                if (c && d) { part.joints1 = std::move(j1); part.weights1 = std::move(w1); }
+            }
+            if (const Json* targets = prim.Get("targets")) {
+                for (const Json& t : targets->list) {
+                    std::vector<double> delta;
+                    int w = 0;
+                    size_t n = 0;
+                    if (t.Has("POSITION") && Read(t.Int("POSITION", -1), delta, w, n) && n == count && w == 3) part.targets.push_back(std::move(delta));
+                    else part.targets.emplace_back();
+                }
+            }
             // the triangles
             std::vector<uint32_t> index_;
             if (prim.Has("indices")) {
@@ -605,7 +661,10 @@ struct Importer {
             // one vertex per place (the corners keep their own normals and UVs)
             part.vertices.resize(count);
             for (size_t i = 0; i < count; ++i) {
-                Key k{{float(position[i * 3] * scale), float(position[i * 3 + 1] * scale), float(position[i * 3 + 2] * scale)}};
+                const double file[3] = {position[i * 3] * scale, position[i * 3 + 1] * scale, position[i * 3 + 2] * scale};
+                double own[3];
+                if (world) place(file, own); else { own[0] = file[0]; own[1] = file[1]; own[2] = file[2]; }
+                Key k{{float(own[0]), float(own[1]), float(own[2])}};
                 const auto found = welded.find(k);
                 if (found != welded.end()) part.vertices[i] = found->second;
                 else {
@@ -626,7 +685,7 @@ struct Importer {
             if (!part.hasNormal) part.normals = position;   // without normals the positions are kept, for each triangle's own normal below
             parts.push_back(std::move(part));
         }
-        if (parts.empty()) return meshOut[size_t(index)] = -1;
+        if (parts.empty()) return -1;
 
         Layer uv0, uv1, colour;
         uv0.name = L"Texture_Projection"; uv1.name = L"UV1"; colour.name = L"Col";
@@ -651,8 +710,10 @@ struct Importer {
                 for (int k = 0; k < 3; ++k) {
                     mesh.cornerVertices.push_back(v[k]);
                     const size_t i = c[k];
-                    if (part.hasNormal) { for (int j = 0; j < 3; ++j) mesh.normals.push_back(float(part.normals[i * 3 + size_t(j)])); }
-                    else for (int j = 0; j < 3; ++j) mesh.normals.push_back(float(flat[j]));
+                    const double given[3] = {part.hasNormal ? part.normals[i * 3] : flat[0], part.hasNormal ? part.normals[i * 3 + 1] : flat[1], part.hasNormal ? part.normals[i * 3 + 2] : flat[2]};
+                    double own[3];
+                    turnNormal(given, own);
+                    for (int j = 0; j < 3; ++j) mesh.normals.push_back(float(own[j]));
                     uv0.values.push_back(part.hasUv0 ? float(part.uv0[i * 2]) : 0.0f);
                     uv0.values.push_back(part.hasUv0 ? 1.0f - float(part.uv0[i * 2 + 1]) : 0.0f);   // glTF's V runs down
                     uv0.values.push_back(0.0f);
@@ -667,15 +728,103 @@ struct Importer {
                 }
             }
         }
-        if (mesh.polygonSizes.empty()) return meshOut[size_t(index)] = -1;
+        if (mesh.polygonSizes.empty()) return -1;
         mesh.userNormals = true;
         mesh.uvs.push_back(std::move(uv0));
         if (anyUv1) mesh.uvs.push_back(std::move(uv1));
         if (anyColour) mesh.colours.push_back(std::move(colour));
+
+        // morph targets: where each vertex goes at weight 1
+        size_t targets = 0;
+        for (const Part& part : parts) targets = (std::max)(targets, part.targets.size());
+        if (targets) {
+            std::vector<std::string> names;
+            if (const Json* extras = g->Get("extras")) if (const Json* n = extras->Get("targetNames")) for (const Json& t : n->list) names.push_back(t.text);
+            std::vector<double> weights;
+            if (nodeWeights) weights = *nodeWeights;
+            else if (const Json* w = g->Get("weights")) for (const Json& x : w->list) weights.push_back(x.number);
+            for (size_t k = 0; k < targets; ++k) {
+                Shape shape;
+                shape.name = k < names.size() && !names[k].empty() ? WideOf(names[k]) : L"Target_" + std::to_wstring(k);
+                shape.weight = k < weights.size() ? weights[k] : 0.0;
+                std::set<int> done;
+                for (const Part& part : parts) {
+                    if (k >= part.targets.size() || part.targets[k].empty()) continue;
+                    for (size_t i = 0; i < part.vertices.size(); ++i) {
+                        const double* d = &part.targets[k][i * 3];
+                        if (std::fabs(d[0]) + std::fabs(d[1]) + std::fabs(d[2]) < 1e-9) continue;
+                        if (!done.insert(part.vertices[i]).second) continue;
+                        const double file[3] = {d[0] * scale, d[1] * scale, d[2] * scale};
+                        double own[3];
+                        if (world) turn(file, own); else { own[0] = file[0]; own[1] = file[1]; own[2] = file[2]; }
+                        shape.vertices.push_back(part.vertices[i]);
+                        for (int j = 0; j < 3; ++j) shape.offsets.push_back(float(own[j]));
+                    }
+                }
+                mesh.shapes.push_back(std::move(shape));
+            }
+        }
+
+        // the skin: each joint's vertices and weights
+        if (skin >= 0) {
+            const Json* skins = root.Get("skins");
+            const Json* s = skins ? skins->At(size_t(skin)) : nullptr;
+            const Json* joints = s ? s->Get("joints") : nullptr;
+            if (joints) {
+                std::vector<Matrix> bindOf(joints->Size());
+                if (s->Has("inverseBindMatrices")) {
+                    std::vector<double> m;
+                    int w = 0;
+                    size_t n = 0;
+                    if (Read(s->Int("inverseBindMatrices", -1), m, w, n) && w == 16 && n >= joints->Size()) {
+                        for (size_t j = 0; j < joints->Size(); ++j) {
+                            Matrix inv;
+                            for (int c = 0; c < 4; ++c) for (int r = 0; r < 4; ++r) inv.m[r][c] = m[j * 16 + size_t(c * 4 + r)];
+                            for (int r = 0; r < 3; ++r) inv.m[r][3] *= scale;
+                            bindOf[j] = Inverse(inv);   // the joint's world transform when the mesh was bound
+                        }
+                    } else Tell("the inverse bind matrices of a skin cannot be read");
+                }
+                std::vector<Bone> bones(joints->Size());
+                for (size_t j = 0; j < bones.size(); ++j) bones[j].bind = bindOf[j];
+                std::vector<char> assigned(mesh.positions.size() / 3, 0);
+                for (const Part& part : parts) {
+                    if (part.joints.empty()) continue;
+                    for (size_t i = 0; i < part.vertices.size(); ++i) {
+                        const int xv = part.vertices[i];
+                        if (assigned[size_t(xv)]) continue;
+                        assigned[size_t(xv)] = 1;
+                        double total = 0;
+                        std::vector<std::pair<size_t, double>> influences;
+                        for (int set = 0; set < 2; ++set) {
+                            const std::vector<double>& j = set ? part.joints1 : part.joints;
+                            const std::vector<double>& w = set ? part.weights1 : part.weights;
+                            if (j.empty()) continue;
+                            for (int k = 0; k < 4; ++k) {
+                                const double weight = w[i * 4 + size_t(k)];
+                                const size_t joint = size_t(j[i * 4 + size_t(k)]);
+                                if (weight > 1e-6 && joint < bones.size()) { influences.emplace_back(joint, weight); total += weight; }
+                            }
+                        }
+                        if (total <= 0) continue;
+                        for (const auto& in : influences) { bones[in.first].vertices.push_back(xv); bones[in.first].weights.push_back(float(in.second / total)); }
+                    }
+                }
+                for (size_t j = 0; j < bones.size(); ++j) {
+                    const int node = size_t(joints->list[j].number) < nodeOut.size() ? nodeOut[size_t(joints->list[j].number)] : -1;
+                    if (node < 0 || bones[j].vertices.empty()) continue;
+                    bones[j].node = node;
+                    mesh.bones.push_back(std::move(bones[j]));
+                }
+                for (const Json& j : joints->list) {
+                    const int node = size_t(j.number) < nodeOut.size() ? nodeOut[size_t(j.number)] : -1;
+                    if (node >= 0) out.nodes[size_t(node)].joint = true;
+                }
+            }
+        }
         const int at = int(out.meshes.size());
         out.meshes.push_back(std::move(mesh));
-        meshMaterials[size_t(index)] = slots;
-        return meshOut[size_t(index)] = at;
+        return at;
     }
 
     // ---- nodes ----
@@ -735,6 +884,11 @@ struct Importer {
         return lightOut[size_t(index)] = at;
     }
 
+    std::vector<int> nodeOut;        // glTF node -> out.nodes (-1: not in the scene)
+    std::vector<Matrix> worldOf;     // out.nodes -> world transform at rest, in Softimage units
+    struct Pending { int node, mesh, skin; std::vector<double> weights; bool ownWeights; };
+    std::vector<Pending> pending;    // skinned meshes, built once every joint has its node
+
     void AddNode(int index, int parent, std::vector<int>& visiting) {
         const Json* list = root.Get("nodes");
         const Json* g = list ? list->At(size_t(index)) : nullptr;
@@ -755,32 +909,168 @@ struct Importer {
         }
         Decompose(m, RotationOrder::XYZ, n.translation, n.rotation, n.scale);
         n.softimageScaling = false;   // glTF passes a parent's scale on as a matrix product
+        const int mine = int(out.nodes.size());
+        worldOf.resize(size_t(mine) + 1);
+        worldOf[size_t(mine)] = parent >= 0 ? worldOf[size_t(parent)] * m : m;
+        if (nodeOut.size() <= size_t(index)) nodeOut.resize(size_t(index) + 1, -1);
+        nodeOut[size_t(index)] = mine;
         if (g->Has("mesh")) {
             const int gm = g->Int("mesh", -1);
-            const int mesh = MeshOf(gm);
-            if (mesh >= 0) {
-                n.mesh = mesh;
-                n.materials = meshMaterials[size_t(gm)];
-                if (n.name.empty()) {
-                    const Json* meshes = root.Get("meshes");
-                    const Json* mj = meshes ? meshes->At(size_t(gm)) : nullptr;
-                    if (mj) n.name = WideOf(mj->Str("name"));
-                }
+            std::vector<double> weights;
+            bool own = false;
+            if (const Json* w = g->Get("weights")) { own = true; for (const Json& x : w->list) weights.push_back(x.number); }
+            const Json* meshes = root.Get("meshes");
+            const Json* mj = meshes ? meshes->At(size_t(gm)) : nullptr;
+            if (mj && n.name.empty()) n.name = WideOf(mj->Str("name"));
+            if (g->Has("skin")) pending.push_back({mine, gm, g->Int("skin", -1), weights, own});   // after all the nodes are there
+            else if (mj && HasTargets(gm)) {
+                std::vector<int> slots;
+                const int mesh = BuildMesh(gm, -1, nullptr, own ? &weights : nullptr, slots);
+                if (mesh >= 0) { n.mesh = mesh; n.materials = slots; }
+            } else if (mj) {
+                const int mesh = MeshOf(gm);
+                if (mesh >= 0) { n.mesh = mesh; n.materials = meshMaterials[size_t(gm)]; }
             }
-            if (g->Has("skin")) Tell("skins are not imported yet");
         }
         if (g->Has("camera")) n.camera = CameraOf(g->Int("camera", -1));
         if (const Json* ext = g->Get("extensions"))
             if (const Json* l = ext->Get("KHR_lights_punctual")) n.light = LightOf(l->Int("light", -1));
-        if (n.name.empty()) n.name = (n.camera >= 0 ? L"Camera_" : n.light >= 0 ? L"Light_" : n.mesh >= 0 ? L"Mesh_" : L"Node_") + std::to_wstring(index);
-        const int mine = int(out.nodes.size());
+        if (n.name.empty()) n.name = (n.camera >= 0 ? L"Camera_" : n.light >= 0 ? L"Light_" : n.mesh >= 0 || g->Has("mesh") ? L"Mesh_" : L"Node_") + std::to_wstring(index);
         out.nodes.push_back(n);
         visiting.push_back(index);
         if (const Json* children = g->Get("children")) for (const Json& c : children->list) AddNode(int(c.number), mine, visiting);
         visiting.pop_back();
     }
 
-    void Build() {
+    // ---- animation ----
+    struct Sampler { std::vector<double> times, values; int width = 0; bool cubic = false, step = false; };
+
+    bool LoadSampler(const Json& animation, int index, int width, Sampler& s) {
+        const Json* samplers = animation.Get("samplers");
+        const Json* g = samplers ? samplers->At(size_t(index)) : nullptr;
+        if (!g) return false;
+        int w = 0;
+        size_t n = 0, m = 0;
+        std::vector<double> in;
+        if (!Read(g->Int("input", -1), s.times, w, n) || w != 1 || !Read(g->Int("output", -1), s.values, w, m) || n == 0) return false;
+        const std::string kind = g->Str("interpolation");
+        s.cubic = kind == "CUBICSPLINE";
+        s.step = kind == "STEP";
+        const size_t per = s.cubic ? 3u : 1u;
+        if (width <= 0) width = int(s.values.size() / (n * per));   // morph weights: as many as the mesh has targets
+        if (width <= 0 || s.values.size() < n * per * size_t(width)) return false;
+        s.width = width;
+        return true;
+    }
+
+    static void Eval(const Sampler& s, double t, double* result, bool rotation) {
+        const size_t n = s.times.size(), w = size_t(s.width), per = s.cubic ? 3u : 1u;
+        auto value = [&](size_t k, size_t part) { return &s.values[(k * per + (s.cubic ? part : 0)) * w]; };   // part: 0 in tangent, 1 value, 2 out tangent
+        if (t <= s.times[0] || n == 1) { for (size_t i = 0; i < w; ++i) result[i] = value(0, 1)[i]; return; }
+        if (t >= s.times[n - 1]) { for (size_t i = 0; i < w; ++i) result[i] = value(n - 1, 1)[i]; return; }
+        const size_t k = size_t(std::upper_bound(s.times.begin(), s.times.end(), t) - s.times.begin()) - 1;
+        const double t0 = s.times[k], t1 = s.times[k + 1], span = t1 - t0, u = span > 0 ? (t - t0) / span : 0.0;
+        const double* a = value(k, 1);
+        const double* b = value(k + 1, 1);
+        if (s.step) { for (size_t i = 0; i < w; ++i) result[i] = a[i]; return; }
+        if (s.cubic) {
+            const double* m0 = value(k, 2);
+            const double* m1 = value(k + 1, 0);
+            const double u2 = u * u, u3 = u2 * u;
+            const double h00 = 2 * u3 - 3 * u2 + 1, h10 = u3 - 2 * u2 + u, h01 = -2 * u3 + 3 * u2, h11 = u3 - u2;
+            for (size_t i = 0; i < w; ++i) result[i] = h00 * a[i] + h10 * span * m0[i] + h01 * b[i] + h11 * span * m1[i];
+        } else if (rotation && w == 4) {
+            double dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+            double bb[4] = {b[0], b[1], b[2], b[3]};
+            if (dot < 0) { for (double& c : bb) c = -c; dot = -dot; }
+            double wa = 1.0 - u, wb = u;
+            if (dot < 0.9995) { const double angle = std::acos(dot), sn = std::sin(angle); wa = std::sin((1.0 - u) * angle) / sn; wb = std::sin(u * angle) / sn; }
+            for (int i = 0; i < 4; ++i) result[i] = wa * a[i] + wb * bb[i];
+        } else {
+            for (size_t i = 0; i < w; ++i) result[i] = a[i] + (b[i] - a[i]) * u;
+        }
+        if (rotation && w == 4) {
+            const double l = std::sqrt(result[0] * result[0] + result[1] * result[1] + result[2] * result[2] + result[3] * result[3]);
+            if (l > 0) for (int i = 0; i < 4; ++i) result[i] /= l;
+        }
+    }
+
+    // The first animation, sampled at every frame (30 a second).
+    void Animate(const ImportOptions& options) {
+        const Json* animations = root.Get("animations");
+        if (!animations || animations->Size() == 0) return;
+        if (!options.animation) return;
+        if (animations->Size() > 1) Tell("only the first of the file's " + std::to_string(animations->Size()) + " animations is imported");
+        const Json& animation = animations->list[0];
+        const Json* channels = animation.Get("channels");
+        if (!channels) return;
+        struct Channels { Sampler t, r, s, w; bool ht = false, hr = false, hs = false, hw = false; };
+        std::map<int, Channels> perNode;
+        double last = 0.0;
+        for (const Json& c : channels->list) {
+            const Json* target = c.Get("target");
+            if (!target || !target->Has("node")) continue;
+            const int node = target->Int("node", -1);
+            if (node < 0 || size_t(node) >= nodeOut.size() || nodeOut[size_t(node)] < 0) continue;
+            const std::string path = target->Str("path");
+            Channels& ch = perNode[node];
+            const int sampler = c.Int("sampler", -1);
+            if (path == "translation") ch.ht = LoadSampler(animation, sampler, 3, ch.t);
+            else if (path == "rotation") ch.hr = LoadSampler(animation, sampler, 4, ch.r);
+            else if (path == "scale") ch.hs = LoadSampler(animation, sampler, 3, ch.s);
+            else if (path == "weights") ch.hw = LoadSampler(animation, sampler, 0, ch.w);
+            else { Tell("animation of " + path + " is not imported"); continue; }
+            for (const Sampler* s : {&ch.t, &ch.r, &ch.s, &ch.w}) if (!s->times.empty()) last = (std::max)(last, s->times.back());
+        }
+        const double rate = 30.0;
+        int frames = int(std::ceil(last * rate - 1e-9)) + 1;
+        if (frames < 2) return;
+        if (frames > 36000) { frames = 36000; Tell("the animation is longer than 20 minutes: the rest is left out"); }
+        out.frameRate = rate;
+        out.firstFrame = 1;
+        out.lastFrame = frames;
+        const Json* nodes = root.Get("nodes");
+        for (auto& entry : perNode) {
+            const Json* g = nodes ? nodes->At(size_t(entry.first)) : nullptr;
+            Node& n = out.nodes[size_t(nodeOut[size_t(entry.first)])];
+            Channels& ch = entry.second;
+            if (g && (ch.ht || ch.hr || ch.hs)) {
+                double t0[3] = {0, 0, 0}, q0[4] = {0, 0, 0, 1}, s0[3] = {1, 1, 1};
+                if (const Json* f = g->Get("translation")) for (int k = 0; k < 3 && size_t(k) < f->Size(); ++k) t0[k] = f->list[size_t(k)].number;
+                if (const Json* f = g->Get("rotation")) for (int k = 0; k < 4 && size_t(k) < f->Size(); ++k) q0[k] = f->list[size_t(k)].number;
+                if (const Json* f = g->Get("scale")) for (int k = 0; k < 3 && size_t(k) < f->Size(); ++k) s0[k] = f->list[size_t(k)].number;
+                n.track.clear();
+                for (int f = 0; f < frames; ++f) {
+                    const double time = f / rate;
+                    double t[3] = {t0[0], t0[1], t0[2]}, q[4] = {q0[0], q0[1], q0[2], q0[3]}, s[3] = {s0[0], s0[1], s0[2]};
+                    if (ch.ht) Eval(ch.t, time, t, false);
+                    if (ch.hr) Eval(ch.r, time, q, true);
+                    if (ch.hs) Eval(ch.s, time, s, false);
+                    for (double& v : t) v *= scale;
+                    const Matrix m = FromQuaternion(q, t, s);
+                    double tr[3], ro[3], sc[3];
+                    Decompose(m, n.rotationOrder, tr, ro, sc);
+                    for (int k = 0; k < 3; ++k) n.track.push_back(tr[k]);
+                    for (int k = 0; k < 3; ++k) n.track.push_back(ro[k]);
+                    for (int k = 0; k < 3; ++k) n.track.push_back(sc[k]);
+                }
+                Unroll(n.track);
+                if (!Varies(n.track, 9)) n.track.clear();
+            }
+            if (ch.hw && n.mesh >= 0) {
+                Mesh& mesh = out.meshes[size_t(n.mesh)];
+                std::vector<double> weights(size_t(ch.w.width));
+                for (size_t k = 0; k < mesh.shapes.size() && k < size_t(ch.w.width); ++k) mesh.shapes[k].track.clear();
+                for (int f = 0; f < frames; ++f) {
+                    Eval(ch.w, f / rate, weights.data(), false);
+                    for (size_t k = 0; k < mesh.shapes.size() && k < weights.size(); ++k) mesh.shapes[k].track.push_back(weights[k]);
+                }
+                for (Shape& shape : mesh.shapes) if (!Varies(shape.track, 1)) { if (!shape.track.empty()) shape.weight = shape.track[0]; shape.track.clear(); }
+            }
+        }
+    }
+
+    void Build(const ImportOptions& options) {
         out.centimetresPerUnit = 10.0;
         scale = 100.0 / out.centimetresPerUnit;   // metres to Softimage units
         std::vector<int> roots;
@@ -794,20 +1084,26 @@ struct Importer {
             for (const Json& n : nodes->list) if (const Json* c = n.Get("children")) for (const Json& i : c->list) children.insert(int(i.number));
             for (size_t i = 0; i < nodes->Size(); ++i) if (!children.count(int(i))) roots.push_back(int(i));
         }
+        if (const Json* nodes = root.Get("nodes")) nodeOut.assign(nodes->Size(), -1);
         std::vector<int> visiting;
         for (int r : roots) AddNode(r, -1, visiting);
-        if (const Json* animations = root.Get("animations")) if (animations->Size() > 0) Tell("animations are not imported yet");
-        if (root.Has("skins")) Tell("skins are not imported yet");
+        for (const Pending& p : pending) {   // the skinned meshes
+            std::vector<int> slots;
+            const Matrix world = worldOf[size_t(p.node)];
+            const int mesh = BuildMesh(p.mesh, p.skin, &world, p.ownWeights ? &p.weights : nullptr, slots);
+            if (mesh >= 0) { out.nodes[size_t(p.node)].mesh = mesh; out.nodes[size_t(p.node)].materials = slots; }
+        }
+        Animate(options);
     }
 };
 
 }  // namespace
 
-bool ImportGltf(const std::wstring& path, Scene& scene, const ImportOptions&, std::vector<std::wstring>& notes, std::wstring& error) {
+bool ImportGltf(const std::wstring& path, Scene& scene, const ImportOptions& options, std::vector<std::wstring>& notes, std::wstring& error) {
     try {
         Importer importer(path, scene, notes);
         if (!importer.Load(error)) return false;
-        importer.Build();
+        importer.Build(options);
         if (scene.nodes.empty()) { error = L"the file has no objects"; return false; }
         return true;
     } catch (const std::exception& e) {
