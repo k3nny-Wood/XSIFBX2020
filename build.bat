@@ -12,6 +12,10 @@ if not defined VCVARS set "VCVARS=C:\Program Files\Microsoft Visual Studio\2022\
 call "%VCVARS%" -vcvars_ver=%VCVARS_VER% >nul
 if not exist build\plugin mkdir build\plugin
 if not defined PLUGDIR set "PLUGDIR=workgroup\Addons\XsiFbx\Application\Plugins"
+rem (a package builds the Microsoft runtime into the add-on: CRT=/MT, with the SDK's -mt libraries)
+if not defined CRT set "CRT=/MD"
+set "CRTSUF=md"
+if "%CRT%"=="/MT" set "CRTSUF=mt"
 if not exist "%PLUGDIR%" mkdir "%PLUGDIR%"
 
 if not exist "%XSISDK_ROOT%\include\xsi_application.h" (
@@ -23,7 +27,7 @@ if not exist "%FBXSDK_ROOT%\include\fbxsdk.h" (
   goto fail
 )
 set "FBXLIB=%FBXSDK_ROOT%\lib\x64\release"
-cl /nologo /W3 /EHsc /std:c++17 /O2 /MD /LD /D_WINDOWS /DWIN64 /I src /I "%XSISDK_ROOT%\include" /I "%FBXSDK_ROOT%\include" /Fo:build\plugin\ src\plugin.cpp src\xsi_scene.cpp src\scene.cpp src\fbx_io.cpp src\textures.cpp src\xsi_materials.cpp src\xsi_extras.cpp src\xsi_skin.cpp /Fe:"%PLUGDIR%\XsiFbx.64.dll" /link /IMPLIB:build\plugin\XsiFbx.lib /LIBPATH:"%XSISDK_ROOT%\lib\nt-x86-64" sicppsdk.lib sicoresdk.lib "%FBXLIB%\libfbxsdk-md.lib" "%FBXLIB%\libxml2-md.lib" "%FBXLIB%\zlib-md.lib" bcrypt.lib advapi32.lib user32.lib comdlg32.lib
+cl /nologo /W3 /EHsc /std:c++17 /O2 %CRT% /LD /D_WINDOWS /DWIN64 /I src /I "%XSISDK_ROOT%\include" /I "%FBXSDK_ROOT%\include" /Fo:build\plugin\ src\plugin.cpp src\xsi_scene.cpp src\scene.cpp src\fbx_io.cpp src\textures.cpp src\xsi_materials.cpp src\xsi_extras.cpp src\xsi_skin.cpp /Fe:"%PLUGDIR%\XsiFbx.64.dll" /link /IMPLIB:build\plugin\XsiFbx.lib /LIBPATH:"%XSISDK_ROOT%\lib\nt-x86-64" sicppsdk.lib sicoresdk.lib "%FBXLIB%\libfbxsdk-%CRTSUF%.lib" "%FBXLIB%\libxml2-%CRTSUF%.lib" "%FBXLIB%\zlib-%CRTSUF%.lib" bcrypt.lib advapi32.lib user32.lib comdlg32.lib
 if errorlevel 1 goto fail
 echo Built: %PLUGDIR%\XsiFbx.64.dll
 exit /b 0

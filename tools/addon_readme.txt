@@ -1,0 +1,33 @@
+XsiFbx - FBX 2020 import and export for Autodesk Softimage 2015 SP2 (64 bit, Windows)
+
+INSTALL
+  Drag the .xsiaddon file into a Softimage 3D view (or File > Add-On > Install), choose the User location, and
+  restart Softimage. Nothing else needs to be installed.
+  This is a separate add-on: Softimage's own FBX plug-in stays as it is.
+
+USE
+  File > Export > FBX 2020 (XsiFbx)...   writes the selected objects and their children (with nothing selected, every
+                                         mesh, null, model, camera and light under the scene root)
+  File > Import > FBX 2020 (XsiFbx)...   asks for the file and the options (Materials: Cycles Principled BSDF,
+                                         Softimage Phong or None; pictures beside the file; animation; instances),
+                                         then builds the file's objects under the scene root
+  From a script:
+    Application.XsiFbxExport File, SelectionOnly, Ascii, EmbedTextures, Animation
+    Application.XsiFbxImport File, Materials, FindTextures, Animation, Instances, MaterialType
+    (MaterialType 0 = Cycles Principled BSDF, 1 = Softimage Phong)
+
+  Files are written Y up, in centimetres, as binary FBX 2020 (or text). Import converts other up axes and units.
+  Carried: hierarchy and transforms, polygon meshes (UV sets, vertex colours, hard edges, creases, normals),
+  materials and textures (Cycles Principled BSDF when the Sycles add-on is installed, or Softimage Phong: your choice on import), cameras,
+  lights, animation (sampled per frame), skeletons and envelopes, shape keys, model instances.
+  Quixel Megascans files: pictures lying beside the file are put on the materials.
+  The full list is in the README of the source repository.
+
+REMOVE
+  Close Softimage, then delete the XsiFbx folder from your Addons folder.
+
+GOOD TO KNOW
+  - Built on Autodesk's FBX SDK 2020.3.11, which is built into the add-on.
+  - No Softimage file is changed. Tested only with Softimage 2015 SP2 on Windows 11. Provided as is, without warranty.
+
+Source: https://github.com/k3nny-Wood/XSIFBX2020

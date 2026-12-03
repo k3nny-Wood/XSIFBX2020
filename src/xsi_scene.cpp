@@ -369,12 +369,12 @@ void ReadScene(const std::vector<X3DObject>& roots, xf::Scene& scene, std::vecto
             ReadDeformers(objects[i], objects, contexts, contexts[i], scene, scene.meshes[size_t(scene.nodes[i].mesh)], animation, notes);
 }
 
-bool BuildScene(const xf::Scene& scene, X3DObject parent, std::vector<X3DObject>& created, std::vector<std::wstring>& notes) {
+bool BuildScene(const xf::Scene& scene, X3DObject parent, std::vector<X3DObject>& created, std::vector<std::wstring>& notes, bool phongMaterials) {
     const size_t count = scene.nodes.size();
     created.assign(count, X3DObject());
     bool all = true;
     if (scene.Animated()) WriteTimeline(scene);   // first: keys are placed by the frame rate in force
-    MaterialBuilder materials(scene);
+    MaterialBuilder materials(scene, phongMaterials);
 
     // What becomes of each node. A Softimage instance brings its model's objects with it, so the copies listed under it
     // are not made. Other objects sharing a mesh become instances too: the first is made a model holding the mesh, and

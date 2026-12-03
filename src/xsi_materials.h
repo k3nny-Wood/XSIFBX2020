@@ -19,12 +19,14 @@ private:
 
 class MaterialBuilder {
 public:
-    explicit MaterialBuilder(const xf::Scene& scene) : scene_(scene), made_(scene.materials.size()) {}
+    // phong: always Softimage's own Phong material, even when the Sycles add-on is there.
+    explicit MaterialBuilder(const xf::Scene& scene, bool phong = false) : scene_(scene), phong_(phong), made_(scene.materials.size()) {}
     // Puts the node's materials on the object: the first on the object, the others on polygon clusters.
     void Assign(XSI::X3DObject& object, const xf::Node& node, const xf::Mesh& mesh, std::vector<std::wstring>& notes);
 
 private:
     std::wstring Make(int index, std::vector<std::wstring>& notes);   // the material's full name; empty: it failed
     const xf::Scene& scene_;
+    bool phong_;
     std::vector<std::wstring> made_;
 };

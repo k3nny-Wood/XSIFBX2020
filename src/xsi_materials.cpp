@@ -255,6 +255,12 @@ Sub XfBuildPhong(xfOld)
         XfWire xfImage.FullName, xfPhong & "diffuse"
         XfWire xfImage.FullName, xfPhong & "ambient"
     End If
+    If xfMaps.Exists("Normal") Then   ' image clip -> Normal Map (XSINormalMap3) -> the Phong's bump port (the clip goes straight to the Map port)
+        Set xfNormalClip = Application.SICreateImageClip2(xfMaps("Normal"))
+        Set xfNormal = Application.CreateShaderFromProgID("Softimage.XSINormalMap3.1.0", xfPath, "NormalMap3")
+        XfWire xfNormalClip(0).FullName, xfNormal.FullName & ".Map"
+        XfWire xfNormal.FullName, xfPhong & "bump"
+    End If
 End Sub
 
 Function XfMake()
@@ -262,10 +268,12 @@ Function XfMake()
     xfPath = xfMaterial.FullName
     xfOld = xfMaterial.Shaders(0).FullName   ' the new material's own Phong shader, named as the material
     Set xfSurface = Nothing
-    On Error Resume Next
-    Set xfSurface = XfNode("PrincipledBSDF", "cycPrincipledBSDF")
-    Err.Clear
-    On Error GoTo 0
+    If Not xfPhongOnly Then
+        On Error Resume Next
+        Set xfSurface = XfNode("PrincipledBSDF", "cycPrincipledBSDF")
+        Err.Clear
+        On Error GoTo 0
+    End If
     If xfSurface Is Nothing Then
         XfBuildPhong xfOld
     Else
@@ -312,8 +320,9 @@ std::wstring MaterialBuilder::Make(int index, std::vector<std::wstring>& notes) 
     if (name.empty() || iswdigit(name[0])) name = L"Material_" + name;
     const float glow = (std::max)((std::max)(m.emission[0], m.emission[1]), (std::max)(m.emission[2], 1.0f));
     std::wostringstream o;
-    o << L"Dim xfMaps, xfName, xfRed, xfGreen, xfBlue, xfMetallic, xfRoughness, xfSpecular, xfOpacity, xfTransmission, xfIor, xfGlowRed, xfGlowGreen, xfGlowBlue, xfGlowStrength\n";
+    o << L"Dim xfMaps, xfName, xfRed, xfGreen, xfBlue, xfMetallic, xfRoughness, xfSpecular, xfOpacity, xfTransmission, xfIor, xfGlowRed, xfGlowGreen, xfGlowBlue, xfGlowStrength, xfPhongOnly\n";
     o << L"xfName = " << Quoted(name) << L"\n";
+    o << L"xfPhongOnly = " << (phong_ ? L"True" : L"False") << L"\n";
     const std::pair<const wchar_t*, double> values[] = {
         {L"xfRed", m.colour[0]}, {L"xfGreen", m.colour[1]}, {L"xfBlue", m.colour[2]}, {L"xfMetallic", m.metallic}, {L"xfRoughness", m.roughness},
         {L"xfSpecular", m.specular}, {L"xfOpacity", m.opacity}, {L"xfTransmission", m.transmission}, {L"xfIor", m.ior},
@@ -321,7 +330,11 @@ std::wstring MaterialBuilder::Make(int index, std::vector<std::wstring>& notes) 
     for (const auto& v : values) o << v.first << L" = " << Decimal(v.second) << L"\n";
     o << L"Set xfMaps = CreateObject(\"Scripting.Dictionary\")\n";
     for (int i = 0; i < xf::MapCount; ++i) {
-        if (m.maps[i].empty() || GetFileAttributesW(m.maps[i].c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        if (m.maps[i].empty()) continue;
+        if (GetFileAttributesW(m.maps[i].c_str()) == INVALID_FILE_ATTRIBUTES) {
+            notes.push_back(m.name + L": picture not found (" + std::wstring(xf::kMapNames[i], xf::kMapNames[i] + strlen(xf::kMapNames[i])) + L"): " + m.maps[i]);
+            continue;
+        }
         const std::string key = xf::kMapNames[i];
         o << L"xfMaps.Add " << Quoted(std::wstring(key.begin(), key.end())) << L", " << Quoted(m.maps[i]) << L"\n";
     }

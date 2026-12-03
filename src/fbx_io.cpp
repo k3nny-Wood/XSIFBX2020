@@ -490,7 +490,32 @@ bool Exists(const std::wstring& path) {
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-// The picture a texture names: where it says, where it lies relative to the file, or by its name beside the file.
+// A file by its name under `folder`, in the folders below it down to `depth` levels (case does not matter); `budget` bounds the directory entries looked at.
+std::wstring FindByName(const std::wstring& folder, const std::wstring& name, int depth, int& budget) {
+    if (budget <= 0 || name.empty()) return std::wstring();
+    WIN32_FIND_DATAW entry;
+    const HANDLE find = FindFirstFileW((folder + L"\\*").c_str(), &entry);
+    if (find == INVALID_HANDLE_VALUE) return std::wstring();
+    std::vector<std::wstring> below;
+    std::wstring found;
+    do {
+        if (--budget < 0) break;
+        const std::wstring entryName = entry.cFileName;
+        if (entryName == L"." || entryName == L"..") continue;
+        if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { below.push_back(entryName); continue; }
+        if (_wcsicmp(entryName.c_str(), name.c_str()) == 0) { found = folder + L"\\" + entryName; break; }
+    } while (FindNextFileW(find, &entry));
+    FindClose(find);
+    if (!found.empty() || depth <= 0) return found;
+    for (const std::wstring& sub : below) {
+        found = FindByName(folder + L"\\" + sub, name, depth - 1, budget);
+        if (!found.empty()) break;
+    }
+    return found;
+}
+
+// The picture a texture names: where it says, where it lies relative to the file, or else found by its name (also with another picture extension)
+// beside the file, in the folders below it (textures, the .fbm folder of embedded pictures ...) and one level up.
 std::wstring PictureOf(const FbxFileTexture* texture, const std::wstring& folder) {
     auto native = [](std::wstring s) { for (wchar_t& c : s) if (c == L'/') c = L'\\'; return s; };
     const std::wstring full = native(Wide(texture->GetFileName())), relative = native(Wide(texture->GetRelativeFileName()));
@@ -500,6 +525,18 @@ std::wstring PictureOf(const FbxFileTexture* texture, const std::wstring& folder
     const std::wstring name = any.substr(any.find_last_of(L"\\") + 1);
     for (const wchar_t* sub : {L"\\", L"\\textures\\", L"\\..\\"})
         if (!name.empty() && Exists(folder + sub + name)) return folder + sub + name;
+    if (!name.empty()) {
+        const size_t dot = name.find_last_of(L'.');
+        const std::wstring stem = dot == std::wstring::npos ? name : name.substr(0, dot);
+        std::vector<std::wstring> names{name};
+        for (const wchar_t* extension : {L".png", L".jpg", L".jpeg", L".tga", L".tif", L".tiff", L".bmp", L".exr", L".dds"}) names.push_back(stem + extension);
+        for (const std::wstring& candidate : names) {
+            int budget = 4000;
+            std::wstring hit = FindByName(folder, candidate, 3, budget);
+            if (hit.empty()) { budget = 2000; hit = FindByName(folder + L"\\..", candidate, 1, budget); }
+            if (!hit.empty()) return hit;
+        }
+    }
     return full;
 }
 
