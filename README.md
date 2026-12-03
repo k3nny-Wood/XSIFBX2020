@@ -92,8 +92,10 @@ become Softimage units (1 m = 10 units).
     occlusion/roughness/metallic picture, normal picture and scale, occlusion picture and strength, emissive picture, colour
     and strength, alpha mode (opaque, mask with its cutoff, blend), opacity, IOR, specular, transmission. Without that add-on
     the Cycles kind (or Phong) is made instead. A base colour factor is ignored where a picture is on the base colour.
-  - Cycles Principled BSDF and Softimage Phong use what they can read (colours, factors, base colour, normal, emission and
-    occlusion pictures); the packed roughness/metallic picture needs the Vulkan type.
+  - Cycles Principled BSDF and Softimage Phong use what they can read. For Cycles that is colours, factors, the base colour,
+    normal and emission pictures, the packed picture (split with a Separate Color node: green to Roughness, blue to
+    Metallic; the roughness and metallic factors are then 1) and the occlusion picture (its red channel, multiplied
+    into the base colour). Softimage Phong takes the colour and normal pictures only.
 - **Pictures** held inside the file are written to a `<file>_textures` folder beside it (Softimage needs files); other
   pictures are found by their path relative to the file. WebP and KTX2 pictures are not readable by Softimage and are noted.
 - **Not carried:** Draco and meshopt compression (the import stops), material variants, other

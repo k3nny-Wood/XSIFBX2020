@@ -190,6 +190,12 @@ Sub XfBuildCycles(xfSurface, xfOld)
     XfColour xfPort & "EmissionColor", xfGlowRed, xfGlowGreen, xfGlowBlue
     Application.SetValue xfPort & "EmissionStrength", xfGlowStrength
 
+    ' glTF's packed picture: occlusion in red, roughness in green, metallic in blue
+    Set xfPacked = Nothing
+    If xfMaps.Exists("Packed") Then
+        Set xfPacked = XfNode("SeparateColor", "cycSeparatePacked")
+        XfWire XfPicture("Packed", False).FullName & ".outColor", xfPacked.FullName & ".Color"
+    End If
     If xfMaps.Exists("BaseColour") Then
         Set xfColourNode = XfPicture("BaseColour", True)
         If xfMaps.Exists("Occlusion") Then
@@ -197,15 +203,30 @@ Sub XfBuildCycles(xfSurface, xfOld)
             Application.SetValue xfMix.FullName & ".Type", "Multiply"
             Application.SetValue xfMix.FullName & ".Factor", 1
             XfWire xfColourNode.FullName & ".outColor", xfMix.FullName & ".A"
-            XfWire XfPicture("Occlusion", False).FullName & ".outColor", xfMix.FullName & ".B"
+            If Not xfPacked Is Nothing And xfMaps("Occlusion") = xfMaps("Packed") Then
+                XfWire xfPacked.FullName & ".outA", xfMix.FullName & ".B"   ' the red of the packed picture
+            ElseIf xfLinear Then   ' (a glTF picture: the occlusion is its red)
+                Set xfOccSplit = XfNode("SeparateColor", "cycSeparateOcclusion")
+                XfWire XfPicture("Occlusion", False).FullName & ".outColor", xfOccSplit.FullName & ".Color"
+                XfWire xfOccSplit.FullName & ".outA", xfMix.FullName & ".B"
+            Else
+                XfWire XfPicture("Occlusion", False).FullName & ".outColor", xfMix.FullName & ".B"
+            End If
             XfWire xfMix.FullName & ".outResult", xfPort & "BaseColor"
         Else
             XfWire xfColourNode.FullName & ".outColor", xfPort & "BaseColor"
         End If
     End If
-    If xfMaps.Exists("Metallic") Then XfWire XfPicture("Metallic", False).FullName & ".outColor", xfPort & "Metallic"
+    If xfMaps.Exists("Metallic") Then
+        XfWire XfPicture("Metallic", False).FullName & ".outColor", xfPort & "Metallic"
+    ElseIf Not xfPacked Is Nothing Then
+        XfWire xfPacked.FullName & ".outC", xfPort & "Metallic"   ' the blue
+        Application.SetValue xfPort & "Metallic", 1
+    End If
     If xfMaps.Exists("Roughness") Then
         XfWire XfPicture("Roughness", False).FullName & ".outColor", xfPort & "Roughness"
+    ElseIf Not xfPacked Is Nothing Then
+        XfWire xfPacked.FullName & ".outB", xfPort & "Roughness"   ' the green
     ElseIf xfMaps.Exists("Glossiness") Then
         Set xfInvert = XfNode("Invert", "cycInvert")
         XfWire XfPicture("Glossiness", False).FullName & ".outColor", xfInvert.FullName & ".Color"
