@@ -31,7 +31,7 @@ The add-on is written to `workgroup\Addons\XsiFbx`. In Softimage, connect the `w
   - `Application.XsiFbxImport File, Materials, FindTextures, Animation, Instances, MaterialType`
 
 Files are written Y up, in centimetres, as binary FBX 2020 (or text). Import reads whatever the SDK reads and converts
-other up axes and units: a Softimage unit counts as 10 cm.
+other up axes and units. A Softimage unit counts as 10 cm unless the import or export page says otherwise ("One unit is (cm)": 1 for centimetres, 10 for decimetres, 100 for metres; the commands take `CentimetresPerUnit`).
 
 ## What is carried
 
@@ -105,7 +105,7 @@ everything without one).
 ## glTF import
 
 Reads glTF 2.0 (`.gltf` and `.glb`) through the same exchange form as FBX, so objects are built the same way. The file's metres
-become Softimage units (1 m = 10 units).
+become Softimage units (1 m = 10 units, or what "One unit is (cm)" says).
 
 - **Carried:** the node hierarchy with its transforms, meshes (every primitive becomes polygons on one mesh, one material
   slot per primitive; vertices at the same place are joined, normals and UVs stay per corner; a primitive without normals

@@ -894,6 +894,7 @@ bool ImportFbx(const std::wstring& path, Scene& out, const ImportOptions& option
     importer->Destroy();
 
     if (scene->GetGlobalSettings().GetAxisSystem() != FbxAxisSystem::MayaYUp) FbxAxisSystem::MayaYUp.DeepConvertScene(scene);
+    out.centimetresPerUnit = options.centimetresPerUnit;
     const double scale = scene->GetGlobalSettings().GetSystemUnit().GetScaleFactor() / out.centimetresPerUnit;
     FbxAnimLayer* layer = nullptr;
     if (options.animation && scene->GetSrcObjectCount<FbxAnimCurve>() > 0)

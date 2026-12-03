@@ -122,9 +122,22 @@ std::vector<X3DObject> Build(const xf::Scene& scene, std::vector<std::wstring>& 
 LONG g_materialType = 0;   // 0 Cycles Principled BSDF (Softimage Phong when the Sycles add-on is not there), 1 Softimage Phong, 2 no materials, 3 Vulkan PBR
 LONG g_gltfMaterialType = 3;   // the same for glTF files
 bool g_findTextures = true, g_animation = true, g_instances = true;
+double g_cmPerUnit = 10.0;   // what one Softimage unit is, in centimetres: the page lets the user say (Softimage itself does not store it)
 bool g_askOptions = false;   // XsiImport chose the file itself: the import it passes it to still opens the options page
 
 // Opens the import options page (modal); false: cancelled. The values it holds are left in the arguments and remembered.
+// The export has one choice: how big a Softimage unit is. Cancelled: false.
+bool AskExportUnit(const wchar_t* title) {
+    Application app;
+    CustomProperty page;
+    if (app.GetActiveSceneRoot().AddProperty(L"XsiFbxExportOptions", false, L"XsiFbxExportOptions", page) != CStatus::OK) return true;
+    CValueArray ia; ia.Add(page.GetFullName()); ia.Add(CValue()); ia.Add(title); ia.Add((LONG)siModal); ia.Add(true); CValue ir;
+    const CStatus st = app.ExecuteCommand(L"InspectObj", ia, ir);
+    if (st == CStatus::OK) g_cmPerUnit = double(page.GetParameterValue(L"unit"));
+    CValueArray da; da.Add(page.GetFullName()); CValue dr; app.ExecuteCommand(L"DeleteObj", da, dr);
+    return st == CStatus::OK;
+}
+
 bool AskOptions(const wchar_t* title, LONG& materialType, bool& findTextures, bool& animation, bool& instances) {
     Application app;
     g_materialType = materialType;
@@ -138,6 +151,7 @@ bool AskOptions(const wchar_t* title, LONG& materialType, bool& findTextures, bo
         animation = bool(page.GetParameterValue(L"animation"));
         instances = bool(page.GetParameterValue(L"instances"));
         g_findTextures = findTextures; g_animation = animation; g_instances = instances;
+        g_cmPerUnit = double(page.GetParameterValue(L"unit"));
     }
     CValueArray da; da.Add(page.GetFullName()); CValue dr; app.ExecuteCommand(L"DeleteObj", da, dr);
     return st == CStatus::OK;
@@ -147,6 +161,7 @@ bool AskOptions(const wchar_t* title, LONG& materialType, bool& findTextures, bo
 
 PLUGIN_EXPORT CStatus XSILoadPlugin(PluginRegistrar& reg) {
     reg.RegisterProperty(L"XsiFbxImportOptions");
+    reg.RegisterProperty(L"XsiFbxExportOptions");
     reg.PutAuthor(L"XsiFbx");
     reg.PutName(L"XsiFbx");
     reg.PutVersion(0, 1);
@@ -172,6 +187,7 @@ PLUGIN_EXPORT CStatus XsiFbxImportOptions_Define(CRef& ref) {
     p.AddParameter(L"findtextures", CValue::siBool, siPersistable, L"Pictures Beside the File", L"", g_findTextures, q);
     p.AddParameter(L"animation", CValue::siBool, siPersistable, L"Animation", L"", g_animation, q);
     p.AddParameter(L"instances", CValue::siBool, siPersistable, L"Keep Instances", L"", g_instances, q);
+    p.AddParameter(L"unit", CValue::siDouble, siPersistable, L"Unit Size", L"", g_cmPerUnit, 0.001, 100000.0, 0.1, 1000.0, q);
     return CStatus::OK;
 }
 
@@ -190,7 +206,22 @@ PLUGIN_EXPORT CStatus XsiFbxImportOptions_DefineLayout(CRef& ref) {
     l.AddGroup(L"Scene");
     l.AddItem(L"animation", L"Animation");
     l.AddItem(L"instances", L"Keep Instances");
+    l.AddItem(L"unit", L"One unit is (cm)");   // 1 = centimetres, 10 = decimetres (Softimage's default), 100 = metres
     l.EndGroup();
+    return CStatus::OK;
+}
+
+PLUGIN_EXPORT CStatus XsiFbxExportOptions_Define(CRef& ref) {
+    CustomProperty p = Context(ref).GetSource();
+    Parameter q;
+    p.AddParameter(L"unit", CValue::siDouble, siPersistable, L"Unit Size", L"", g_cmPerUnit, 0.001, 100000.0, 0.1, 1000.0, q);
+    return CStatus::OK;
+}
+
+PLUGIN_EXPORT CStatus XsiFbxExportOptions_DefineLayout(CRef& ref) {
+    PPGLayout l = Context(ref).GetSource();
+    l.Clear();
+    l.AddItem(L"unit", L"One unit is (cm)");   // 1 = centimetres, 10 = decimetres (Softimage's default), 100 = metres
     return CStatus::OK;
 }
 
@@ -239,6 +270,7 @@ PLUGIN_EXPORT CStatus XsiFbxExport_Execute(CRef& ref) {
     std::vector<std::wstring> notes;
     xf::Scene scene;
     ReadScene(roots, scene, notes, arguments.GetCount() < 5 || bool(arguments[4]));
+    scene.centimetresPerUnit = g_cmPerUnit;
     std::wstring error;
     const bool ok = xf::ExportFbx(path, scene, options, notes, error);
     Warn(notes);
@@ -254,6 +286,7 @@ PLUGIN_EXPORT CStatus XsiExportGltf_Init(CRef& ref) {
     Command command = context.GetSource();
     command.GetArguments().Add(L"SelectionOnly", true);
     command.GetArguments().Add(L"Animation", true);
+    command.GetArguments().Add(L"CentimetresPerUnit", 0.0);   // 0: the size the last export or import page held (10 at first)
     return CStatus::OK;
 }
 
@@ -274,6 +307,7 @@ PLUGIN_EXPORT CStatus XsiExportGltf_Execute(CRef& ref) {
     std::vector<std::wstring> notes;
     xf::Scene scene;
     ReadScene(roots, scene, notes, options.animation);
+    scene.centimetresPerUnit = arguments.GetCount() > 3 && double(arguments[3]) > 0 ? double(arguments[3]) : g_cmPerUnit;
     std::wstring error;
     const bool ok = xf::ExportGltf(path, scene, options, notes, error);
     Warn(notes);
@@ -303,6 +337,7 @@ PLUGIN_EXPORT CStatus XsiExport_Execute(CRef& ref) {
     std::wstring path = FileFrom(context, true, L"glTF binary (*.glb)\0*.glb\0glTF (*.gltf)\0*.gltf\0FBX (*.fbx)\0*.fbx\0", L"glb", L"glb|gltf|fbx");
     if (path.empty()) return CStatus::OK;
     if (ExtensionOf(path).empty()) path += L".glb";
+    if (Application().IsInteractive() && !AskExportUnit(L"Export Units")) return CStatus::OK;   // cancelled
     const bool fbx = ExtensionOf(path) == L".fbx";
     CValueArray passed;
     passed.Add(CValue(CString(path.c_str())));
@@ -356,6 +391,7 @@ PLUGIN_EXPORT CStatus XsiFbxImport_Execute(CRef& ref) {
         options.animation = animation;
         options.instances = instances;
     }
+    options.centimetresPerUnit = g_cmPerUnit;
     if (!xf::ImportFbx(path, scene, options, notes, error)) {
         Warn(notes);
         Log(L"import failed: " + error, siErrorMsg);
@@ -399,6 +435,7 @@ PLUGIN_EXPORT CStatus XsiFbxImportGltf_Init(CRef& ref) {
     Context context(ref);
     Command command = context.GetSource();
     command.GetArguments().Add(L"MaterialType", (LONG)3);   // 0 Cycles Principled BSDF, 1 Softimage Phong, 2 none, 3 Vulkan PBR (the Cycles kind without the XsiVulkanViewport add-on)
+    command.GetArguments().Add(L"CentimetresPerUnit", 0.0);   // 0: the size the last page held (10 at first)
     return CStatus::OK;
 }
 
@@ -424,6 +461,7 @@ PLUGIN_EXPORT CStatus XsiFbxImportGltf_Execute(CRef& ref) {
     std::vector<std::wstring> notes;
     xf::Scene scene;
     std::wstring error;
+    options.centimetresPerUnit = arguments.GetCount() > 2 && double(arguments[2]) > 0 ? double(arguments[2]) : g_cmPerUnit;
     if (!xf::ImportGltf(path, scene, options, notes, error)) {
         Warn(notes);
         Log(L"glTF import failed: " + error, siErrorMsg);

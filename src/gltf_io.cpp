@@ -1140,7 +1140,7 @@ struct Importer {
     }
 
     void Build(const ImportOptions& options) {
-        out.centimetresPerUnit = 10.0;
+        out.centimetresPerUnit = options.centimetresPerUnit;
         scale = 100.0 / out.centimetresPerUnit;   // metres to Softimage units
         std::vector<int> roots;
         const Json* scenes = root.Get("scenes");
