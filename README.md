@@ -17,8 +17,12 @@ The add-on is written to `workgroup\Addons\XsiFbx`. In Softimage, connect the `w
 
 - **File > Export > FBX 2020 (XsiFbx)...** writes the selected objects and their children; with nothing selected, every
   mesh, null, model, camera and light under the scene root.
-- **File > Import > FBX 2020 (XsiFbx)...** asks for the file, then for the import options (the **Materials** type: Cycles Principled BSDF, Softimage Phong or none; pictures beside the file; animation; keep instances), and builds the file's objects under the scene root. Cancel stops the import. From a script, `MaterialType` 0 is Cycles Principled BSDF and 1 is Softimage Phong; the options page only opens when the command has to ask for the file itself.
-- **File > Import > glTF 2.0 / GLB (XsiFbx)...** reads a `.gltf` (with its `.bin` and pictures) or a `.glb`. See [glTF import](#gltf-import).
+- **File > Import > XsiImport...** is the one import for FBX, glTF and GLB. It asks for the file, picks the reader by the
+  file's type, and opens the options page (the **Materials** type: Cycles Principled BSDF, Softimage Phong, none or Vulkan
+  PBR; pictures beside the file; animation; keep instances), then builds the file's objects under the scene root. Cancel
+  stops the import. A `.fbx` goes to `XsiFbxImport`, a `.gltf` (with its `.bin` and pictures) or `.glb` to
+  `XsiFbxImportGltf` (see [glTF import](#gltf-import)). From a script `Application.XsiImport File` does the same without
+  the options page; `MaterialType` 0 is Cycles Principled BSDF, 1 Softimage Phong, 2 none, 3 Vulkan PBR.
 - Scripting:
   - `Application.XsiFbxImportGltf File, MaterialType` (0 Cycles Principled BSDF, 1 Softimage Phong, 2 none, 3 Vulkan PBR, the default)
   - `Application.XsiFbxExport File, SelectionOnly, Ascii, EmbedTextures, Animation`

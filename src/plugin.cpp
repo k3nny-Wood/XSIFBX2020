@@ -83,6 +83,7 @@ std::vector<X3DObject> Build(const xf::Scene& scene, std::vector<std::wstring>& 
 LONG g_materialType = 0;   // 0 Cycles Principled BSDF (Softimage Phong when the Sycles add-on is not there), 1 Softimage Phong, 2 no materials, 3 Vulkan PBR
 LONG g_gltfMaterialType = 3;   // the same for glTF files
 bool g_findTextures = true, g_animation = true, g_instances = true;
+bool g_askOptions = false;   // XsiImport chose the file itself: the import it passes it to still opens the options page
 
 // Opens the import options page (modal); false: cancelled. The values it holds are left in the arguments and remembered.
 bool AskOptions(const wchar_t* title, LONG& materialType, bool& findTextures, bool& animation, bool& instances) {
@@ -113,6 +114,7 @@ PLUGIN_EXPORT CStatus XSILoadPlugin(PluginRegistrar& reg) {
     reg.RegisterCommand(L"XsiFbxExport", L"XsiFbxExport");
     reg.RegisterCommand(L"XsiFbxImport", L"XsiFbxImport");
     reg.RegisterCommand(L"XsiFbxImportGltf", L"XsiFbxImportGltf");
+    reg.RegisterCommand(L"XsiImport", L"XsiImport");
     reg.RegisterCommand(L"XsiFbxCopy", L"XsiFbxCopy");
     reg.RegisterMenu(siMenuMainFileExportID, L"XsiFbxExportMenu", true, false);
     reg.RegisterMenu(siMenuMainFileImportID, L"XsiFbxImportMenu", true, false);
@@ -163,8 +165,7 @@ PLUGIN_EXPORT CStatus XsiFbxImportMenu_Init(CRef& ref) {
     Context context(ref);
     Menu menu = context.GetSource();
     MenuItem item;
-    menu.AddCommandItem(L"FBX 2020 (XsiFbx)...", L"XsiFbxImport", item);
-    menu.AddCommandItem(L"glTF 2.0 / GLB (XsiFbx)...", L"XsiFbxImportGltf", item);
+    menu.AddCommandItem(L"XsiImport...", L"XsiImport", item);   // FBX, glTF and GLB
     return CStatus::OK;
 }
 
@@ -244,7 +245,8 @@ PLUGIN_EXPORT CStatus XsiFbxImport_Execute(CRef& ref) {
     options.instances = arguments.GetCount() < 5 || bool(arguments[4]);
     LONG materialType = arguments.GetCount() > 5 ? LONG(arguments[5]) : 0;
     // asked for the file by the menu: the options page opens too (Cancel stops the import)
-    const bool askedForFile = arguments.GetCount() == 0 || CString(arguments[0]).Length() == 0;
+    const bool askedForFile = arguments.GetCount() == 0 || CString(arguments[0]).Length() == 0 || g_askOptions;
+    g_askOptions = false;
     if (askedForFile && Application().IsInteractive()) {
         bool findTextures = g_findTextures, animation = g_animation, instances = g_instances;
         materialType = g_materialType;
@@ -267,6 +269,32 @@ PLUGIN_EXPORT CStatus XsiFbxImport_Execute(CRef& ref) {
     return CStatus::OK;
 }
 
+PLUGIN_EXPORT CStatus XsiImport_Init(CRef& ref) {
+    Define(ref, L"Import an FBX, glTF or GLB file (the format follows the file's type)");
+    return CStatus::OK;
+}
+
+// Asks for the file (one dialog for every format), then hands it to the FBX or the glTF import. Returns the number of objects made.
+PLUGIN_EXPORT CStatus XsiImport_Execute(CRef& ref) {
+    Context context(ref);
+    context.PutAttribute(L"ReturnValue", CValue(LONG(-1)));
+    const CValueArray arguments = context.GetAttribute(L"Arguments");
+    const bool named = arguments.GetCount() > 0 && CString(arguments[0]).Length() > 0;
+    const std::wstring path = FileFrom(context, false, L"FBX, glTF and GLB *.fbx;*.gltf;*.glb FBX (*.fbx) *.fbx glTF / GLB (*.gltf;*.glb) *.gltf;*.glb All files *.* ", L"fbx");
+    if (path.empty()) return CStatus::OK;
+    std::wstring ext = path.size() > 4 ? path.substr(path.find_last_of(L'.') == std::wstring::npos ? path.size() : path.find_last_of(L'.')) : std::wstring();
+    for (wchar_t& c : ext) c = towlower(c);
+    const bool gltf = ext == L".gltf" || ext == L".glb";
+    g_askOptions = !named;   // a file chosen here gets the options page; one a script named does not
+    CValueArray passed;
+    passed.Add(CValue(CString(path.c_str())));
+    CValue result;
+    const CStatus status = Application().ExecuteCommand(gltf ? L"XsiFbxImportGltf" : L"XsiFbxImport", passed, result);
+    g_askOptions = false;
+    context.PutAttribute(L"ReturnValue", result);
+    return status;
+}
+
 PLUGIN_EXPORT CStatus XsiFbxImportGltf_Init(CRef& ref) {
     Define(ref, L"Import a glTF 2.0 file (.gltf or .glb)");
     Context context(ref);
@@ -283,7 +311,8 @@ PLUGIN_EXPORT CStatus XsiFbxImportGltf_Execute(CRef& ref) {
     if (path.empty()) return CStatus::OK;
     const CValueArray arguments = context.GetAttribute(L"Arguments");
     LONG materialType = arguments.GetCount() > 1 ? LONG(arguments[1]) : g_gltfMaterialType;
-    const bool askedForFile = arguments.GetCount() == 0 || CString(arguments[0]).Length() == 0;
+    const bool askedForFile = arguments.GetCount() == 0 || CString(arguments[0]).Length() == 0 || g_askOptions;
+    g_askOptions = false;
     xf::ImportOptions options;
     if (askedForFile && Application().IsInteractive()) {
         bool findTextures = false, animation = true, instances = true;
