@@ -74,7 +74,11 @@ become Softimage units (1 m = 10 units).
 - **Carried:** the node hierarchy with its transforms, meshes (every primitive becomes polygons on one mesh, one material
   slot per primitive; vertices at the same place are joined, normals and UVs stay per corner; a primitive without normals
   is flat shaded), two UV sets, vertex colours, strips and fans, sparse accessors, cameras, KHR_lights_punctual lights
-  (strengths are taken as given, not converted from candela or lux).
+  (candela and lux are converted to Softimage's intensity as the Sycles add-on reads it: point and spot
+  lights `cd x 4 pi / 683 / 250`, directional lights `lux / 683`, with 683 lumens per watt and 250 watts per unit).
+- **KHR_texture_transform** (offset, rotation, scale, i.e. tiling) is worked into the UVs of the polygons that use the
+  material, so a material's pictures should share one transform; when they differ the base colour's is used and a warning
+  says so. A transform that names another UV set uses the first.
 - **Skins:** a skinned mesh becomes an envelope on the joint nodes (up to 8 influences per vertex, weights normalised), bound in
   the pose the file's inverse bind matrices give. Like glTF, the mesh node's own transform does not move a skinned mesh: its
   points are stored in the node's space so that the result looks as in the file.
@@ -92,7 +96,7 @@ become Softimage units (1 m = 10 units).
     occlusion pictures); the packed roughness/metallic picture needs the Vulkan type.
 - **Pictures** held inside the file are written to a `<file>_textures` folder beside it (Softimage needs files); other
   pictures are found by their path relative to the file. WebP and KTX2 pictures are not readable by Softimage and are noted.
-- **Not carried:** Draco and meshopt compression (the import stops), texture transforms, material variants, other
+- **Not carried:** Draco and meshopt compression (the import stops), material variants, other
   material extensions (noted), point and line primitives, second UV sets for pictures, animation of cameras, lights and
   materials (KHR_animation_pointer), animations after the first.
 

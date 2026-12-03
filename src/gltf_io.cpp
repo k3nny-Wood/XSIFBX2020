@@ -428,8 +428,18 @@ struct Importer {
         return images[image] = result;
     }
 
+    // KHR_texture_transform: u' = cos * sx * u + sin * sy * v + ox, v' = -sin * sx * u + cos * sy * v + oy (on the file's UVs, V down)
+    struct UvTransform { bool on = false; double a = 1, b = 0, c = 0, d = 0, e = 1, f = 0; };
+    std::map<int, UvTransform> uvOf;   // out.materials index -> the transform of its pictures
+    UvTransform lastTransform;         // that of the picture TextureFile read last
+
+    static bool Same(const UvTransform& x, const UvTransform& y) {
+        return x.on == y.on && std::fabs(x.a - y.a) < 1e-9 && std::fabs(x.b - y.b) < 1e-9 && std::fabs(x.c - y.c) < 1e-9 && std::fabs(x.d - y.d) < 1e-9 && std::fabs(x.e - y.e) < 1e-9 && std::fabs(x.f - y.f) < 1e-9;
+    }
+
     // The picture a glTF texture refers to; texCoord sets above 0 are noted.
     std::wstring TextureFile(const Json* info) {
+        lastTransform = UvTransform();
         if (!info) return std::wstring();
         const int index = info->Int("index", -1);
         const Json* list = root.Get("textures");
@@ -440,7 +450,17 @@ struct Importer {
             if (const Json* ext = t->Get("extensions")) for (const auto& e : ext->members) if (e.second.Has("source")) { source = e.second.Int("source", -1); break; }
         }
         if (info->Int("texCoord", 0) != 0) Tell("a picture uses a second UV set; the first is used");
-        if (const Json* ext = info->Get("extensions")) if (ext->Has("KHR_texture_transform")) Tell("texture transforms (tiling, offset) are not carried");
+        if (const Json* ext = info->Get("extensions"))
+            if (const Json* tr = ext->Get("KHR_texture_transform")) {
+                double o[2] = {0, 0}, sc[2] = {1, 1};
+                if (const Json* f = tr->Get("offset")) for (int k = 0; k < 2 && size_t(k) < f->Size(); ++k) o[k] = f->list[size_t(k)].number;
+                if (const Json* f = tr->Get("scale")) for (int k = 0; k < 2 && size_t(k) < f->Size(); ++k) sc[k] = f->list[size_t(k)].number;
+                const double r = tr->Num("rotation", 0.0), cs = std::cos(r), sn = std::sin(r);
+                lastTransform.on = true;
+                lastTransform.a = cs * sc[0]; lastTransform.b = sn * sc[1]; lastTransform.c = o[0];
+                lastTransform.d = -sn * sc[0]; lastTransform.e = cs * sc[1]; lastTransform.f = o[1];
+                if (tr->Has("texCoord")) Tell("a texture transform names another UV set: the first is used");
+            }
         return source >= 0 ? ImageFile(source) : std::wstring();
     }
 
@@ -471,6 +491,15 @@ struct Importer {
         m.name = WideOf(g->Str("name"));
         if (m.name.empty()) m.name = L"Material_" + std::to_wstring(index);
         m.metallic = 1.0f; m.roughness = 1.0f;   // glTF's defaults
+        UvTransform chosen;
+        bool haveChosen = false, mismatch = false;
+        auto picture = [&](const Json* info, int map) {   // the picture, and its UV transform among the material's
+            m.maps[map] = TextureFile(info);
+            if (m.maps[map].empty()) return;
+            const UvTransform t = lastTransform;
+            if (!haveChosen) { chosen = t; haveChosen = true; }
+            else if (!Same(chosen, t)) { mismatch = true; if (map == MapBaseColour) chosen = t; }
+        };
         m.colour[0] = m.colour[1] = m.colour[2] = 1.0f;
         if (const Json* pbr = g->Get("pbrMetallicRoughness")) {
             if (const Json* f = pbr->Get("baseColorFactor")) {
@@ -479,16 +508,16 @@ struct Importer {
             }
             m.metallic = float(pbr->Num("metallicFactor", 1.0));
             m.roughness = float(pbr->Num("roughnessFactor", 1.0));
-            m.maps[MapBaseColour] = TextureFile(pbr->Get("baseColorTexture"));
-            m.maps[MapPacked] = TextureFile(pbr->Get("metallicRoughnessTexture"));
+            picture(pbr->Get("baseColorTexture"), MapBaseColour);
+            picture(pbr->Get("metallicRoughnessTexture"), MapPacked);
         }
         const Json* normal = g->Get("normalTexture");
-        m.maps[MapNormal] = TextureFile(normal);
+        picture(normal, MapNormal);
         if (normal) m.normalScale = float(normal->Num("scale", 1.0));
         const Json* occlusion = g->Get("occlusionTexture");
-        m.maps[MapOcclusion] = TextureFile(occlusion);
+        picture(occlusion, MapOcclusion);
         if (occlusion) m.occlusionStrength = float(occlusion->Num("strength", 1.0));
-        m.maps[MapEmission] = TextureFile(g->Get("emissiveTexture"));
+        picture(g->Get("emissiveTexture"), MapEmission);
         float glow = 1.0f;
         const Json* extensions = g->Get("extensions");
         if (const Json* f = g->Get("emissiveFactor")) for (int k = 0; k < 3 && size_t(k) < f->Size(); ++k) m.emission[k] = float(f->list[size_t(k)].number);
@@ -517,6 +546,8 @@ struct Importer {
         m.specular = 0.5f;   // Cycles' level for the glTF default
         const int at = int(out.materials.size());
         out.materials.push_back(m);
+        if (chosen.on) uvOf[at] = chosen;   // tiling and the like: worked into the UVs of the polygons with this material
+        if (mismatch) Tell("the pictures of " + Utf8Of(m.name) + " have different texture transforms: the base colour's is used for all of them");
         return materialIndex[size_t(index)] = at;
     }
 
@@ -707,6 +738,7 @@ struct Importer {
                 }
                 mesh.polygonSizes.push_back(3);
                 mesh.polygonMaterials.push_back(part.slot);
+                const auto moved = uvOf.find(slots[size_t(part.slot)]);
                 for (int k = 0; k < 3; ++k) {
                     mesh.cornerVertices.push_back(v[k]);
                     const size_t i = c[k];
@@ -714,8 +746,14 @@ struct Importer {
                     double own[3];
                     turnNormal(given, own);
                     for (int j = 0; j < 3; ++j) mesh.normals.push_back(float(own[j]));
-                    uv0.values.push_back(part.hasUv0 ? float(part.uv0[i * 2]) : 0.0f);
-                    uv0.values.push_back(part.hasUv0 ? 1.0f - float(part.uv0[i * 2 + 1]) : 0.0f);   // glTF's V runs down
+                    double u = part.hasUv0 ? part.uv0[i * 2] : 0.0, w = part.hasUv0 ? part.uv0[i * 2 + 1] : 0.0;
+                    if (moved != uvOf.end() && part.hasUv0) {   // KHR_texture_transform
+                        const UvTransform& t = moved->second;
+                        const double nu = t.a * u + t.b * w + t.c, nw = t.d * u + t.e * w + t.f;
+                        u = nu; w = nw;
+                    }
+                    uv0.values.push_back(float(u));
+                    uv0.values.push_back(part.hasUv0 ? 1.0f - float(w) : 0.0f);   // glTF's V runs down
                     uv0.values.push_back(0.0f);
                     if (anyUv1) {
                         uv1.values.push_back(part.hasUv1 ? float(part.uv1[i * 2]) : 0.0f);
@@ -876,9 +914,11 @@ struct Importer {
         const std::string type = g->Str("type");
         l.type = type == "directional" ? LightType::Directional : type == "spot" ? LightType::Spot : LightType::Point;
         if (const Json* c = g->Get("color")) for (int k = 0; k < 3 && size_t(k) < c->Size(); ++k) l.colour[k] = float(c->list[size_t(k)].number);
-        l.intensity = g->Num("intensity", 1.0);
+        // candela and lux to Softimage's intensity, as Sycles reads it (250 watts per unit for point and spot lights, watts per
+        // square metre for infinite ones) with the usual 683 lumens per watt
+        const double raw = g->Num("intensity", 1.0);
+        l.intensity = l.type == LightType::Directional ? raw / 683.0 : raw * 4.0 * 3.14159265358979323846 / 683.0 / 250.0;
         if (l.type == LightType::Spot) if (const Json* s = g->Get("spot")) l.cone = 2.0 * s->Num("outerConeAngle", 0.7853981634) * 180.0 / 3.14159265358979323846;
-        Tell("light strengths are taken as given: glTF's candela and lux are not converted");
         const int at = int(out.lights.size());
         out.lights.push_back(l);
         return lightOut[size_t(index)] = at;
