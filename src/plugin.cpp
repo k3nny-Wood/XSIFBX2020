@@ -116,8 +116,8 @@ PLUGIN_EXPORT CStatus XSILoadPlugin(PluginRegistrar& reg) {
     reg.RegisterCommand(L"XsiFbxImportGltf", L"XsiFbxImportGltf");
     reg.RegisterCommand(L"XsiImport", L"XsiImport");
     reg.RegisterCommand(L"XsiFbxCopy", L"XsiFbxCopy");
-    reg.RegisterMenu(siMenuMainFileExportID, L"XsiFbxExportMenu", true, false);
-    reg.RegisterMenu(siMenuMainFileImportID, L"XsiFbxImportMenu", true, false);
+    reg.RegisterMenu(siMenuMainFileExportID, L"XsiFbxExportMenu", false, false);
+    reg.RegisterMenu(siMenuMainFileImportID, L"XsiFbxImportMenu", false, false);
     return CStatus::OK;
 }
 
