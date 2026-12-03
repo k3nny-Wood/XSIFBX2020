@@ -11,5 +11,7 @@
 // With `animation`, whatever moves over the timeline's range is sampled at every frame.
 void ReadScene(const std::vector<XSI::X3DObject>& roots, xf::Scene& scene, std::vector<std::wstring>& notes, bool animation = true);
 
+// materialType: 0 Cycles Principled BSDF (Phong without the Sycles add-on), 1 Softimage Phong, 3 Vulkan PBR (the XsiVulkanViewport
+// add-on's node; the Cycles kind when it is not installed).
 // Builds the nodes under `parent`; `created` gets one object per node. Softimage renames what clashes.
-bool BuildScene(const xf::Scene& scene, XSI::X3DObject parent, std::vector<XSI::X3DObject>& created, std::vector<std::wstring>& notes, bool phongMaterials = false);
+bool BuildScene(const xf::Scene& scene, XSI::X3DObject parent, std::vector<XSI::X3DObject>& created, std::vector<std::wstring>& notes, int materialType = 0);

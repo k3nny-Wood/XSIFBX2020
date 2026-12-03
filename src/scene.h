@@ -52,7 +52,9 @@ struct Mesh {
 
 // What a material's picture files are used for.
 enum Map { MapBaseColour, MapMetallic, MapRoughness, MapGlossiness, MapSpecular, MapNormal, MapBump, MapDisplacement,
-           MapOpacity, MapEmission, MapOcclusion, MapTransmission, MapCount };
+           MapOpacity, MapEmission, MapOcclusion, MapTransmission,
+           MapPacked,   // glTF's: occlusion in red, roughness in green, metallic in blue
+           MapCount };
 extern const char* const kMapNames[MapCount];
 
 struct Material {
@@ -60,6 +62,11 @@ struct Material {
     float colour[3] = {0.8f, 0.8f, 0.8f};
     float emission[3] = {0, 0, 0};       // colour times strength
     float metallic = 0.0f, roughness = 0.5f, specular = 0.5f, opacity = 1.0f, transmission = 0.0f, ior = 1.45f;
+    // glTF's (used by the Vulkan PBR material)
+    bool linear = false;                 // `colour` and `emission` are linear light, not screen colours
+    int alphaMode = 0;                   // 0 opaque, 1 mask, 2 blend
+    float alphaCutoff = 0.5f, normalScale = 1.0f, occlusionStrength = 1.0f;
+    float specularFactor = 1.0f, specularColour[3] = {1, 1, 1};
     std::wstring maps[MapCount];         // full paths; empty: none
     bool HasMaps() const { for (const std::wstring& m : maps) if (!m.empty()) return true; return false; }
 };

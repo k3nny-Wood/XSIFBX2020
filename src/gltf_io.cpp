@@ -1,0 +1,819 @@
+#include "gltf_io.h"
+#include <windows.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <map>
+#include <set>
+#include <unordered_map>
+
+namespace xf {
+namespace {
+
+// ---- JSON ----
+struct Json {
+    enum Kind { kNull, kBool, kNumber, kText, kList, kObject } kind = kNull;
+    bool flag = false;
+    double number = 0;
+    std::string text;
+    std::vector<Json> list;
+    std::vector<std::pair<std::string, Json>> members;
+    const Json* Get(const char* key) const {
+        if (kind != kObject) return nullptr;
+        for (const auto& m : members) if (m.first == key) return &m.second;
+        return nullptr;
+    }
+    double Num(const char* key, double fallback) const { const Json* v = Get(key); return v && v->kind == kNumber ? v->number : fallback; }
+    int Int(const char* key, int fallback) const { const Json* v = Get(key); return v && v->kind == kNumber ? int(v->number) : fallback; }
+    std::string Str(const char* key) const { const Json* v = Get(key); return v && v->kind == kText ? v->text : std::string(); }
+    bool Has(const char* key) const { return Get(key) != nullptr; }
+    size_t Size() const { return kind == kList ? list.size() : 0; }
+    const Json* At(size_t i) const { return kind == kList && i < list.size() ? &list[i] : nullptr; }
+};
+
+struct Reader {
+    const char* p;
+    const char* end;
+    int depth = 0;
+    void Space() { while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) ++p; }
+    static void Utf8(std::string& out, unsigned c) {
+        if (c < 0x80) out += char(c);
+        else if (c < 0x800) { out += char(0xC0 | (c >> 6)); out += char(0x80 | (c & 63)); }
+        else if (c < 0x10000) { out += char(0xE0 | (c >> 12)); out += char(0x80 | ((c >> 6) & 63)); out += char(0x80 | (c & 63)); }
+        else { out += char(0xF0 | (c >> 18)); out += char(0x80 | ((c >> 12) & 63)); out += char(0x80 | ((c >> 6) & 63)); out += char(0x80 | (c & 63)); }
+    }
+    bool Hex4(unsigned& c) {
+        c = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (p >= end) return false;
+            const char h = *p++;
+            c = c * 16 + unsigned(h >= '0' && h <= '9' ? h - '0' : (h | 32) >= 'a' && (h | 32) <= 'f' ? (h | 32) - 'a' + 10 : 0);
+        }
+        return true;
+    }
+    bool Text(std::string& out) {
+        if (p >= end || *p != '"') return false;
+        ++p;
+        while (p < end && *p != '"') {
+            if (*p == '\\' && p + 1 < end) {
+                ++p;
+                const char e = *p++;
+                switch (e) {
+                    case 'n': out += '\n'; break; case 't': out += '\t'; break; case 'r': out += '\r'; break; case 'b': out += '\b'; break; case 'f': out += '\f'; break;
+                    case 'u': {
+                        unsigned c = 0;
+                        if (!Hex4(c)) return false;
+                        if (c >= 0xD800 && c < 0xDC00 && end - p >= 6 && p[0] == '\\' && p[1] == 'u') {
+                            p += 2;
+                            unsigned low = 0;
+                            if (!Hex4(low)) return false;
+                            c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+                        }
+                        Utf8(out, c);
+                        break;
+                    }
+                    default: out += e;
+                }
+            } else out += *p++;
+        }
+        if (p >= end) return false;
+        ++p;
+        return true;
+    }
+    bool Value(Json& v) {
+        if (++depth > 64) return false;
+        struct Out { int& d; ~Out() { --d; } } out{depth};
+        Space();
+        if (p >= end) return false;
+        if (*p == '{') {
+            ++p; v.kind = Json::kObject;
+            Space();
+            if (p < end && *p == '}') { ++p; return true; }
+            for (;;) {
+                Space();
+                std::string key;
+                if (!Text(key)) return false;
+                Space();
+                if (p >= end || *p++ != ':') return false;
+                Json member;
+                if (!Value(member)) return false;
+                v.members.emplace_back(std::move(key), std::move(member));
+                Space();
+                if (p < end && *p == ',') { ++p; continue; }
+                if (p < end && *p == '}') { ++p; return true; }
+                return false;
+            }
+        }
+        if (*p == '[') {
+            ++p; v.kind = Json::kList;
+            Space();
+            if (p < end && *p == ']') { ++p; return true; }
+            for (;;) {
+                Json item;
+                if (!Value(item)) return false;
+                v.list.push_back(std::move(item));
+                Space();
+                if (p < end && *p == ',') { ++p; continue; }
+                if (p < end && *p == ']') { ++p; return true; }
+                return false;
+            }
+        }
+        if (*p == '"') { v.kind = Json::kText; return Text(v.text); }
+        if (end - p >= 4 && !strncmp(p, "true", 4)) { v.kind = Json::kBool; v.flag = true; p += 4; return true; }
+        if (end - p >= 5 && !strncmp(p, "false", 5)) { v.kind = Json::kBool; p += 5; return true; }
+        if (end - p >= 4 && !strncmp(p, "null", 4)) { p += 4; return true; }
+        char* after = nullptr;
+        v.number = strtod(p, &after);
+        if (after == p) return false;
+        v.kind = Json::kNumber; p = after;
+        return true;
+    }
+};
+
+// ---- text and files ----
+std::string Utf8Of(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string out(size_t(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), &out[0], n, nullptr, nullptr);
+    return out;
+}
+
+std::wstring WideOf(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
+    std::wstring out(size_t(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), &out[0], n);
+    return out;
+}
+
+bool ReadFile_(const std::wstring& path, std::string& out) {
+    std::ifstream f(path.c_str(), std::ios::binary);
+    if (!f) return false;
+    out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    return true;
+}
+
+bool WriteFile_(const std::wstring& path, const std::string& data) {
+    std::ofstream f(path.c_str(), std::ios::binary | std::ios::trunc);
+    return f && f.write(data.data(), std::streamsize(data.size()));
+}
+
+std::string PercentDecoded(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size() + 0 && isxdigit(static_cast<unsigned char>(s[i + 1])) && isxdigit(static_cast<unsigned char>(s[i + 2]))) {
+            out += char(strtol(s.substr(i + 1, 2).c_str(), nullptr, 16));
+            i += 2;
+        } else out += s[i];
+    }
+    return out;
+}
+
+bool Base64(const std::string& in, size_t from, std::string& out) {
+    static int table[256];
+    static bool made = false;
+    if (!made) {
+        for (int& t : table) t = -1;
+        const char* letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (int i = 0; i < 64; ++i) table[static_cast<unsigned char>(letters[i])] = i;
+        made = true;
+    }
+    unsigned bits = 0;
+    int count = 0;
+    out.reserve((in.size() - from) * 3 / 4);
+    for (size_t i = from; i < in.size(); ++i) {
+        const int v = table[static_cast<unsigned char>(in[i])];
+        if (v < 0) continue;   // padding, line breaks
+        bits = (bits << 6) | unsigned(v);
+        if (++count == 4) { out += char(bits >> 16); out += char(bits >> 8); out += char(bits); bits = 0; count = 0; }
+    }
+    if (count == 3) { out += char(bits >> 10); out += char(bits >> 2); }
+    else if (count == 2) out += char(bits >> 4);
+    return true;
+}
+
+std::wstring FolderOf(const std::wstring& path) {
+    const size_t cut = path.find_last_of(L"\\/");
+    return cut == std::wstring::npos ? std::wstring(L".") : path.substr(0, cut);
+}
+
+std::wstring StemOf(const std::wstring& path) {
+    const size_t cut = path.find_last_of(L"\\/");
+    std::wstring name = cut == std::wstring::npos ? path : path.substr(cut + 1);
+    const size_t dot = name.find_last_of(L'.');
+    return dot == std::wstring::npos ? name : name.substr(0, dot);
+}
+
+std::wstring Safe(const std::string& name, const std::wstring& fallback) {
+    std::wstring out;
+    for (wchar_t c : WideOf(name)) out += (iswalnum(c) || c == L'_' || c == L'-' || c == L'.') ? c : L'_';
+    return out.empty() ? fallback : out;
+}
+
+// ---- the file's data ----
+struct Importer {
+    const std::wstring path;
+    Scene& out;
+    std::vector<std::wstring>& notes;
+    Json root;
+    std::string glbBin;
+    bool hasGlbBin = false;
+    std::map<int, std::string> buffers;         // loaded buffers by index
+    std::set<int> failedBuffers;
+    std::map<int, std::wstring> images;          // written or found picture files by image index
+    std::set<std::string> told;
+    double scale = 10.0;                         // metres -> Softimage units
+
+    Importer(const std::wstring& p, Scene& o, std::vector<std::wstring>& n) : path(p), out(o), notes(n) {}
+
+    void Tell(const std::string& what) { if (told.insert(what).second) notes.push_back(L"glTF: " + WideOf(what)); }
+
+    bool Load(std::wstring& error) {
+        std::string file;
+        if (!ReadFile_(path, file)) { error = L"the file could not be read"; return false; }
+        std::string text;
+        if (file.size() >= 12 && std::memcmp(file.data(), "glTF", 4) == 0) {   // binary container
+            uint32_t version = 0, length = 0;
+            std::memcpy(&version, file.data() + 4, 4); std::memcpy(&length, file.data() + 8, 4);
+            if (version != 2) { error = L"only glTF 2.0 files are read"; return false; }
+            size_t at = 12;
+            const size_t stop = (std::min)(size_t(length), file.size());
+            while (at + 8 <= stop) {
+                uint32_t size = 0, type = 0;
+                std::memcpy(&size, file.data() + at, 4); std::memcpy(&type, file.data() + at + 4, 4);
+                at += 8;
+                if (size > stop - at) { error = L"the file is cut short"; return false; }
+                if (type == 0x4E4F534Au && text.empty()) text.assign(file.data() + at, size);
+                else if (type == 0x004E4942u && !hasGlbBin) { glbBin.assign(file.data() + at, size); hasGlbBin = true; }
+                at += (size + 3u) & ~3u;
+            }
+            if (text.empty()) { error = L"the file has no JSON chunk"; return false; }
+        } else text = std::move(file);
+        size_t start = text.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
+        Reader reader{text.data() + start, text.data() + text.size()};
+        if (!reader.Value(root) || root.kind != Json::kObject) { error = L"not a glTF file (the JSON could not be read)"; return false; }
+        const Json* asset = root.Get("asset");
+        if (!asset || asset->Str("version").compare(0, 2, "2.") != 0) { error = L"only glTF 2.0 files are read"; return false; }
+        if (const Json* required = root.Get("extensionsRequired"))
+            for (const Json& e : required->list) {
+                const std::string name = e.text;
+                if (name == "KHR_draco_mesh_compression" || name == "EXT_meshopt_compression" || name == "KHR_mesh_quantization") {
+                    if (name == "KHR_mesh_quantization") continue;   // only widens the component types read below
+                    error = L"the file is compressed with " + WideOf(name) + L", which is not supported";
+                    return false;
+                }
+            }
+        return true;
+    }
+
+    // ---- accessors ----
+    const std::string* Buffer(int index) {
+        const auto found = buffers.find(index);
+        if (found != buffers.end()) return &found->second;
+        if (failedBuffers.count(index)) return nullptr;
+        const Json* list = root.Get("buffers");
+        const Json* b = list ? list->At(size_t(index)) : nullptr;
+        std::string data;
+        bool ok = false;
+        if (b) {
+            const std::string uri = b->Str("uri");
+            if (uri.empty()) { if (index == 0 && hasGlbBin) { data = glbBin; ok = true; } }
+            else if (uri.compare(0, 5, "data:") == 0) { const size_t comma = uri.find(','); if (comma != std::string::npos) ok = Base64(uri, comma + 1, data); }
+            else ok = ReadFile_(FolderOf(path) + L"\\" + WideOf(PercentDecoded(uri)), data);
+        }
+        if (!ok) { failedBuffers.insert(index); Tell("buffer " + std::to_string(index) + " could not be read"); return nullptr; }
+        return &(buffers[index] = std::move(data));
+    }
+
+    bool ViewBytes(int view, const std::string*& data, size_t& offset, size_t& length, size_t& stride) {
+        const Json* list = root.Get("bufferViews");
+        const Json* v = list ? list->At(size_t(view)) : nullptr;
+        if (!v) return false;
+        data = Buffer(v->Int("buffer", -1));
+        if (!data) return false;
+        offset = size_t(v->Num("byteOffset", 0));
+        length = size_t(v->Num("byteLength", 0));
+        stride = size_t(v->Num("byteStride", 0));
+        return offset <= data->size() && length <= data->size() - offset;
+    }
+
+    static int Components(const std::string& type) {
+        if (type == "SCALAR") return 1; if (type == "VEC2") return 2; if (type == "VEC3") return 3; if (type == "VEC4") return 4;
+        if (type == "MAT2") return 4; if (type == "MAT3") return 9; if (type == "MAT4") return 16;
+        return 0;
+    }
+
+    static size_t TypeSize(int component) {
+        switch (component) { case 5120: case 5121: return 1; case 5122: case 5123: return 2; case 5125: case 5126: return 4; default: return 0; }
+    }
+
+    static double One(const unsigned char* b, int component, bool normalized) {
+        switch (component) {
+            case 5120: { const int8_t v = int8_t(b[0]); return normalized ? (std::max)(v / 127.0, -1.0) : v; }
+            case 5121: return normalized ? b[0] / 255.0 : b[0];
+            case 5122: { int16_t v; std::memcpy(&v, b, 2); return normalized ? (std::max)(v / 32767.0, -1.0) : v; }
+            case 5123: { uint16_t v; std::memcpy(&v, b, 2); return normalized ? v / 65535.0 : v; }
+            case 5125: { uint32_t v; std::memcpy(&v, b, 4); return v; }
+            default: { float v; std::memcpy(&v, b, 4); return v; }
+        }
+    }
+
+    // The accessor's values as numbers (`width` per element), sparse changes included.
+    bool Read(int index, std::vector<double>& values, int& width, size_t& count) {
+        const Json* list = root.Get("accessors");
+        const Json* a = list ? list->At(size_t(index)) : nullptr;
+        if (!a) return false;
+        width = Components(a->Str("type"));
+        const int component = a->Int("componentType", 0);
+        const size_t size = TypeSize(component);
+        count = size_t(a->Num("count", 0));
+        const Json* nm = a->Get("normalized");
+        const bool normalized = nm && nm->flag;
+        if (!width || !size || count > 100000000u) return false;
+        values.assign(count * size_t(width), 0.0);
+        if (a->Has("bufferView")) {
+            const std::string* data = nullptr;
+            size_t offset = 0, length = 0, stride = 0;
+            if (!ViewBytes(a->Int("bufferView", -1), data, offset, length, stride)) return false;
+            offset += size_t(a->Num("byteOffset", 0));
+            const size_t element = size * size_t(width) + (width == 1 ? 0 : 0);
+            if (!stride) stride = element;
+            if (count && (offset + (count - 1) * stride + element > data->size())) return false;
+            const unsigned char* base = reinterpret_cast<const unsigned char*>(data->data());
+            for (size_t i = 0; i < count; ++i)
+                for (int k = 0; k < width; ++k) values[i * size_t(width) + size_t(k)] = One(base + offset + i * stride + size_t(k) * size, component, normalized);
+        }
+        if (const Json* sparse = a->Get("sparse")) {
+            const size_t changed = size_t(sparse->Num("count", 0));
+            const Json* ix = sparse->Get("indices");
+            const Json* vx = sparse->Get("values");
+            if (!ix || !vx) return false;
+            const std::string *id = nullptr, *vd = nullptr;
+            size_t io = 0, il = 0, is = 0, vo = 0, vl = 0, vs = 0;
+            if (!ViewBytes(ix->Int("bufferView", -1), id, io, il, is) || !ViewBytes(vx->Int("bufferView", -1), vd, vo, vl, vs)) return false;
+            io += size_t(ix->Num("byteOffset", 0)); vo += size_t(vx->Num("byteOffset", 0));
+            const int ic = ix->Int("componentType", 5125);
+            const size_t isz = TypeSize(ic);
+            if (!isz || io + changed * isz > id->size() || vo + changed * size * size_t(width) > vd->size()) return false;
+            for (size_t i = 0; i < changed; ++i) {
+                const size_t at = size_t(One(reinterpret_cast<const unsigned char*>(id->data()) + io + i * isz, ic, false));
+                if (at >= count) continue;
+                for (int k = 0; k < width; ++k) values[at * size_t(width) + size_t(k)] = One(reinterpret_cast<const unsigned char*>(vd->data()) + vo + (i * size_t(width) + size_t(k)) * size, component, normalized);
+            }
+        }
+        return true;
+    }
+
+    // ---- pictures ----
+    std::wstring ImageFile(int image) {
+        const auto known = images.find(image);
+        if (known != images.end()) return known->second;
+        std::wstring result;
+        const Json* list = root.Get("images");
+        const Json* im = list ? list->At(size_t(image)) : nullptr;
+        if (im) {
+            const std::string uri = im->Str("uri"), mime = im->Str("mimeType");
+            if (!uri.empty() && uri.compare(0, 5, "data:") != 0) {
+                result = FolderOf(path) + L"\\" + WideOf(PercentDecoded(uri));
+                for (wchar_t& c : result) if (c == L'/') c = L'\\';
+            } else {
+                std::string bytes, kind = mime;
+                if (!uri.empty()) {   // a data URI
+                    const size_t comma = uri.find(','), semi = uri.find(';');
+                    if (comma != std::string::npos) {
+                        if (kind.empty() && uri.size() > 5 && semi != std::string::npos) kind = uri.substr(5, semi - 5);
+                        Base64(uri, comma + 1, bytes);
+                    }
+                } else if (im->Has("bufferView")) {
+                    const std::string* data = nullptr;
+                    size_t offset = 0, length = 0, stride = 0;
+                    if (ViewBytes(im->Int("bufferView", -1), data, offset, length, stride)) bytes.assign(*data, offset, length);
+                }
+                const char* extension = kind == "image/jpeg" ? ".jpg" : kind == "image/webp" ? ".webp" : kind == "image/ktx2" ? ".ktx2" : ".png";
+                if (bytes.empty()) Tell("picture " + std::to_string(image) + " has no data");
+                else {
+                    std::wstring folder = path + L"_textures";
+                    CreateDirectoryW(folder.c_str(), nullptr);
+                    std::wstring file = folder + L"\\" + Safe(im->Str("name"), StemOf(path) + L"_image" + std::to_wstring(image)) + WideOf(extension);
+                    // a picture named after itself with its type already in the name keeps one extension
+                    const std::wstring ext = WideOf(extension);
+                    const size_t twice = file.rfind(ext);
+                    if (twice != std::wstring::npos && twice > ext.size() && file.compare(twice - ext.size(), ext.size(), ext) == 0) file.erase(twice);
+                    // the same name for another picture gets its number
+                    const DWORD a = GetFileAttributesW(file.c_str());
+                    if (a != INVALID_FILE_ATTRIBUTES) {
+                        std::string existing;
+                        if (!ReadFile_(file, existing) || existing != bytes) {
+                            const size_t dot = file.find_last_of(L'.');
+                            file = file.substr(0, dot) + L"_" + std::to_wstring(image) + file.substr(dot);
+                        }
+                    }
+                    if (WriteFile_(file, bytes)) result = file;
+                    else Tell("a picture could not be written to " + Utf8Of(file));
+                }
+            }
+        }
+        if (!result.empty()) {
+            const std::wstring lower = [&] { std::wstring l = result; for (wchar_t& c : l) c = towlower(c); return l; }();
+            if (lower.size() > 5 && (lower.compare(lower.size() - 5, 5, L".webp") == 0 || lower.compare(lower.size() - 5, 5, L".ktx2") == 0))
+                Tell("picture " + Utf8Of(result) + " is a type Softimage cannot read (webp and ktx2 are not supported)");
+        }
+        return images[image] = result;
+    }
+
+    // The picture a glTF texture refers to; texCoord sets above 0 are noted.
+    std::wstring TextureFile(const Json* info) {
+        if (!info) return std::wstring();
+        const int index = info->Int("index", -1);
+        const Json* list = root.Get("textures");
+        const Json* t = list ? list->At(size_t(index)) : nullptr;
+        if (!t) return std::wstring();
+        int source = t->Int("source", -1);
+        if (source < 0) {   // a texture whose picture comes by an extension
+            if (const Json* ext = t->Get("extensions")) for (const auto& e : ext->members) if (e.second.Has("source")) { source = e.second.Int("source", -1); break; }
+        }
+        if (info->Int("texCoord", 0) != 0) Tell("a picture uses a second UV set; the first is used");
+        if (const Json* ext = info->Get("extensions")) if (ext->Has("KHR_texture_transform")) Tell("texture transforms (tiling, offset) are not carried");
+        return source >= 0 ? ImageFile(source) : std::wstring();
+    }
+
+    // ---- materials ----
+    int defaultMaterial = -1;
+    std::vector<int> materialIndex;   // glTF material -> out.materials
+
+    int DefaultMaterial() {
+        if (defaultMaterial >= 0) return defaultMaterial;
+        Material m;
+        m.name = L"glTF_default";
+        m.linear = true;
+        m.colour[0] = m.colour[1] = m.colour[2] = 1.0f;
+        m.metallic = 1.0f; m.roughness = 1.0f;
+        defaultMaterial = int(out.materials.size());
+        out.materials.push_back(m);
+        return defaultMaterial;
+    }
+
+    int MaterialOf(int index) {
+        const Json* list = root.Get("materials");
+        const Json* g = list ? list->At(size_t(index)) : nullptr;
+        if (!g) return DefaultMaterial();
+        if (materialIndex.size() <= size_t(index)) materialIndex.resize(size_t(index) + 1, -2);
+        if (materialIndex[size_t(index)] != -2) return materialIndex[size_t(index)];
+        Material m;
+        m.linear = true;
+        m.name = WideOf(g->Str("name"));
+        if (m.name.empty()) m.name = L"Material_" + std::to_wstring(index);
+        m.metallic = 1.0f; m.roughness = 1.0f;   // glTF's defaults
+        m.colour[0] = m.colour[1] = m.colour[2] = 1.0f;
+        if (const Json* pbr = g->Get("pbrMetallicRoughness")) {
+            if (const Json* f = pbr->Get("baseColorFactor")) {
+                for (int k = 0; k < 3 && size_t(k) < f->Size(); ++k) m.colour[k] = float(f->list[size_t(k)].number);
+                if (f->Size() > 3) m.opacity = float(f->list[3].number);
+            }
+            m.metallic = float(pbr->Num("metallicFactor", 1.0));
+            m.roughness = float(pbr->Num("roughnessFactor", 1.0));
+            m.maps[MapBaseColour] = TextureFile(pbr->Get("baseColorTexture"));
+            m.maps[MapPacked] = TextureFile(pbr->Get("metallicRoughnessTexture"));
+        }
+        const Json* normal = g->Get("normalTexture");
+        m.maps[MapNormal] = TextureFile(normal);
+        if (normal) m.normalScale = float(normal->Num("scale", 1.0));
+        const Json* occlusion = g->Get("occlusionTexture");
+        m.maps[MapOcclusion] = TextureFile(occlusion);
+        if (occlusion) m.occlusionStrength = float(occlusion->Num("strength", 1.0));
+        m.maps[MapEmission] = TextureFile(g->Get("emissiveTexture"));
+        float glow = 1.0f;
+        const Json* extensions = g->Get("extensions");
+        if (const Json* f = g->Get("emissiveFactor")) for (int k = 0; k < 3 && size_t(k) < f->Size(); ++k) m.emission[k] = float(f->list[size_t(k)].number);
+        const std::string mode = g->Str("alphaMode");
+        m.alphaMode = mode == "MASK" ? 1 : mode == "BLEND" ? 2 : 0;
+        m.alphaCutoff = float(g->Num("alphaCutoff", 0.5));
+        if (extensions) {
+            if (const Json* e = extensions->Get("KHR_materials_emissive_strength")) glow = float(e->Num("emissiveStrength", 1.0));
+            if (const Json* e = extensions->Get("KHR_materials_ior")) m.ior = float(e->Num("ior", 1.5));
+            else m.ior = 1.5f;
+            if (const Json* e = extensions->Get("KHR_materials_transmission")) {
+                m.transmission = float(e->Num("transmissionFactor", 0.0));
+                if (e->Has("transmissionTexture")) Tell("transmission pictures are not read");
+            }
+            if (const Json* e = extensions->Get("KHR_materials_specular")) {
+                m.specularFactor = float(e->Num("specularFactor", 1.0));
+                if (const Json* c = e->Get("specularColorFactor")) for (int k = 0; k < 3 && size_t(k) < c->Size(); ++k) m.specularColour[k] = float(c->list[size_t(k)].number);
+                if (e->Has("specularTexture") || e->Has("specularColorTexture")) Tell("specular pictures are not read");
+            }
+            for (const auto& e : extensions->members) {
+                if (e.first == "KHR_materials_emissive_strength" || e.first == "KHR_materials_ior" || e.first == "KHR_materials_transmission" || e.first == "KHR_materials_specular" || e.first == "KHR_materials_unlit" || e.first == "KHR_texture_transform") continue;
+                Tell("material extension " + e.first + " is not carried (" + Utf8Of(m.name) + ")");
+            }
+        } else m.ior = 1.5f;
+        for (float& c : m.emission) c *= glow;
+        m.specular = 0.5f;   // Cycles' level for the glTF default
+        const int at = int(out.materials.size());
+        out.materials.push_back(m);
+        return materialIndex[size_t(index)] = at;
+    }
+
+    // ---- meshes ----
+    struct Key {
+        float p[3];
+        bool operator==(const Key& o) const { return std::memcmp(p, o.p, sizeof p) == 0; }
+    };
+    struct KeyHash {
+        size_t operator()(const Key& k) const {
+            uint32_t a[3];
+            std::memcpy(a, k.p, sizeof a);
+            return size_t((uint64_t(a[0]) * 73856093u) ^ (uint64_t(a[1]) * 19349663u) ^ (uint64_t(a[2]) * 83492791u));
+        }
+    };
+
+    std::vector<int> meshOut;                        // glTF mesh -> out.meshes (-2: not made yet, -1: failed)
+    std::vector<std::vector<int>> meshMaterials;     // glTF mesh -> the materials of its slots
+
+    int MeshOf(int index) {
+        if (meshOut.size() <= size_t(index)) { meshOut.resize(size_t(index) + 1, -2); meshMaterials.resize(size_t(index) + 1); }
+        if (meshOut[size_t(index)] != -2) return meshOut[size_t(index)];
+        const Json* list = root.Get("meshes");
+        const Json* g = list ? list->At(size_t(index)) : nullptr;
+        const Json* primitives = g ? g->Get("primitives") : nullptr;
+        if (!primitives) return meshOut[size_t(index)] = -1;
+        Mesh mesh;
+        std::unordered_map<Key, int, KeyHash> welded;
+        std::map<int, int> slotOf;   // material (glTF index, -1 none) -> slot
+        std::vector<int> slots;
+        bool anyUv1 = false, anyColour = false;
+        struct Part { std::vector<int> vertices; std::vector<uint32_t> triangles; std::vector<double> normals, uv0, uv1, colour; int cw = 0; bool hasNormal = false; bool hasUv0 = false, hasUv1 = false; int slot = 0; };
+        std::vector<Part> parts;
+        for (size_t pi = 0; pi < primitives->Size(); ++pi) {
+            const Json& prim = primitives->list[pi];
+            const Json* attributes = prim.Get("attributes");
+            const int mode = prim.Int("mode", 4);
+            if (!attributes || !attributes->Has("POSITION")) continue;
+            if (mode < 4) { Tell("points and lines are not imported (mesh " + std::to_string(index) + ")"); continue; }
+            if (prim.Has("targets")) Tell("morph targets are not imported yet");
+            if (const Json* ext = prim.Get("extensions")) {
+                if (ext->Has("KHR_draco_mesh_compression")) { Tell("a Draco compressed mesh was left out"); continue; }
+                if (ext->Has("KHR_materials_variants")) Tell("material variants are not carried: the default material is used");
+            }
+            std::vector<double> position;
+            int width = 0;
+            size_t count = 0;
+            if (!Read(attributes->Int("POSITION", -1), position, width, count) || width != 3) { Tell("a mesh has positions that cannot be read"); continue; }
+            Part part;
+            auto optional = [&](const char* name, std::vector<double>& values, int expected, bool& present) {
+                present = false;
+                if (!attributes->Has(name)) return;
+                int w = 0;
+                size_t n = 0;
+                if (Read(attributes->Int(name, -1), values, w, n) && n == count && (w == expected || (expected == 4 && w == 3))) { present = true; if (expected == 4) part.cw = w; }
+            };
+            optional("NORMAL", part.normals, 3, part.hasNormal);
+            optional("TEXCOORD_0", part.uv0, 2, part.hasUv0);
+            optional("TEXCOORD_1", part.uv1, 2, part.hasUv1);
+            bool hasColour = false;
+            optional("COLOR_0", part.colour, 4, hasColour);
+            if (!hasColour) part.colour.clear();
+            anyUv1 = anyUv1 || part.hasUv1;
+            anyColour = anyColour || hasColour;
+            if (attributes->Has("JOINTS_0")) Tell("skins are not imported yet: the mesh is shown in its bind pose");
+            // the triangles
+            std::vector<uint32_t> index_;
+            if (prim.Has("indices")) {
+                std::vector<double> raw;
+                int w = 0;
+                size_t n = 0;
+                if (!Read(prim.Int("indices", -1), raw, w, n)) { Tell("a mesh has indices that cannot be read"); continue; }
+                index_.reserve(n);
+                for (double v : raw) index_.push_back(uint32_t(v));
+            } else { index_.resize(count); for (size_t i = 0; i < count; ++i) index_[i] = uint32_t(i); }
+            for (uint32_t v : index_) if (v >= count) { index_.clear(); Tell("a mesh has an index out of range"); break; }
+            if (mode == 4) { for (size_t i = 0; i + 2 < index_.size(); i += 3) { part.triangles.push_back(index_[i]); part.triangles.push_back(index_[i + 1]); part.triangles.push_back(index_[i + 2]); } }
+            else if (mode == 5) {
+                for (size_t i = 0; i + 2 < index_.size(); ++i) {
+                    if (i & 1) { part.triangles.push_back(index_[i + 1]); part.triangles.push_back(index_[i]); part.triangles.push_back(index_[i + 2]); }
+                    else { part.triangles.push_back(index_[i]); part.triangles.push_back(index_[i + 1]); part.triangles.push_back(index_[i + 2]); }
+                }
+            } else {
+                for (size_t i = 1; i + 1 < index_.size(); ++i) { part.triangles.push_back(index_[0]); part.triangles.push_back(index_[i]); part.triangles.push_back(index_[i + 1]); }
+            }
+            // one vertex per place (the corners keep their own normals and UVs)
+            part.vertices.resize(count);
+            for (size_t i = 0; i < count; ++i) {
+                Key k{{float(position[i * 3] * scale), float(position[i * 3 + 1] * scale), float(position[i * 3 + 2] * scale)}};
+                const auto found = welded.find(k);
+                if (found != welded.end()) part.vertices[i] = found->second;
+                else {
+                    const int at = int(mesh.positions.size() / 3);
+                    welded.emplace(k, at);
+                    mesh.positions.push_back(k.p[0]); mesh.positions.push_back(k.p[1]); mesh.positions.push_back(k.p[2]);
+                    part.vertices[i] = at;
+                }
+            }
+            const int material = prim.Has("material") ? prim.Int("material", -1) : -1;
+            const auto slot = slotOf.find(material);
+            if (slot == slotOf.end()) {
+                part.slot = int(slots.size());
+                slotOf[material] = part.slot;
+                slots.push_back(material >= 0 ? MaterialOf(material) : DefaultMaterial());
+            } else part.slot = slot->second;
+            part.cw = hasColour && count ? int(part.colour.size() / count) : 0;
+            if (!part.hasNormal) part.normals = position;   // without normals the positions are kept, for each triangle's own normal below
+            parts.push_back(std::move(part));
+        }
+        if (parts.empty()) return meshOut[size_t(index)] = -1;
+
+        Layer uv0, uv1, colour;
+        uv0.name = L"Texture_Projection"; uv1.name = L"UV1"; colour.name = L"Col";
+        for (const Part& part : parts) {
+            for (size_t t = 0; t + 2 < part.triangles.size(); t += 3) {
+                const uint32_t c[3] = {part.triangles[t], part.triangles[t + 1], part.triangles[t + 2]};
+                const int v[3] = {part.vertices[c[0]], part.vertices[c[1]], part.vertices[c[2]]};
+                if (v[0] == v[1] || v[1] == v[2] || v[0] == v[2]) continue;   // collapsed by welding
+                // a triangle's own normal where the file gave none
+                double flat[3] = {0, 0, 0};
+                if (!part.hasNormal) {
+                    const double* a = &part.normals[size_t(c[0]) * 3];
+                    const double* b = &part.normals[size_t(c[1]) * 3];
+                    const double* d = &part.normals[size_t(c[2]) * 3];
+                    const double e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, e2[3] = {d[0] - a[0], d[1] - a[1], d[2] - a[2]};
+                    flat[0] = e1[1] * e2[2] - e1[2] * e2[1]; flat[1] = e1[2] * e2[0] - e1[0] * e2[2]; flat[2] = e1[0] * e2[1] - e1[1] * e2[0];
+                    const double length = std::sqrt(flat[0] * flat[0] + flat[1] * flat[1] + flat[2] * flat[2]);
+                    if (length > 0) for (double& f : flat) f /= length;
+                }
+                mesh.polygonSizes.push_back(3);
+                mesh.polygonMaterials.push_back(part.slot);
+                for (int k = 0; k < 3; ++k) {
+                    mesh.cornerVertices.push_back(v[k]);
+                    const size_t i = c[k];
+                    if (part.hasNormal) { for (int j = 0; j < 3; ++j) mesh.normals.push_back(float(part.normals[i * 3 + size_t(j)])); }
+                    else for (int j = 0; j < 3; ++j) mesh.normals.push_back(float(flat[j]));
+                    uv0.values.push_back(part.hasUv0 ? float(part.uv0[i * 2]) : 0.0f);
+                    uv0.values.push_back(part.hasUv0 ? 1.0f - float(part.uv0[i * 2 + 1]) : 0.0f);   // glTF's V runs down
+                    uv0.values.push_back(0.0f);
+                    if (anyUv1) {
+                        uv1.values.push_back(part.hasUv1 ? float(part.uv1[i * 2]) : 0.0f);
+                        uv1.values.push_back(part.hasUv1 ? 1.0f - float(part.uv1[i * 2 + 1]) : 0.0f);
+                        uv1.values.push_back(0.0f);
+                    }
+                    if (anyColour) {
+                        for (int j = 0; j < 4; ++j) colour.values.push_back(part.cw ? (j < part.cw ? float(part.colour[i * size_t(part.cw) + size_t(j)]) : 1.0f) : 1.0f);
+                    }
+                }
+            }
+        }
+        if (mesh.polygonSizes.empty()) return meshOut[size_t(index)] = -1;
+        mesh.userNormals = true;
+        mesh.uvs.push_back(std::move(uv0));
+        if (anyUv1) mesh.uvs.push_back(std::move(uv1));
+        if (anyColour) mesh.colours.push_back(std::move(colour));
+        const int at = int(out.meshes.size());
+        out.meshes.push_back(std::move(mesh));
+        meshMaterials[size_t(index)] = slots;
+        return meshOut[size_t(index)] = at;
+    }
+
+    // ---- nodes ----
+    static Matrix FromQuaternion(const double q[4], const double t[3], const double s[3]) {
+        double x = q[0], y = q[1], z = q[2], w = q[3];
+        const double n = std::sqrt(x * x + y * y + z * z + w * w);
+        if (n > 0) { x /= n; y /= n; z /= n; w /= n; } else { x = y = z = 0; w = 1; }
+        Matrix m;
+        m.m[0][0] = (1 - 2 * (y * y + z * z)) * s[0]; m.m[0][1] = (2 * (x * y - z * w)) * s[1];     m.m[0][2] = (2 * (x * z + y * w)) * s[2];     m.m[0][3] = t[0];
+        m.m[1][0] = (2 * (x * y + z * w)) * s[0];     m.m[1][1] = (1 - 2 * (x * x + z * z)) * s[1]; m.m[1][2] = (2 * (y * z - x * w)) * s[2];     m.m[1][3] = t[1];
+        m.m[2][0] = (2 * (x * z - y * w)) * s[0];     m.m[2][1] = (2 * (y * z + x * w)) * s[1];     m.m[2][2] = (1 - 2 * (x * x + y * y)) * s[2]; m.m[2][3] = t[2];
+        return m;
+    }
+
+    std::vector<int> cameraOut, lightOut;
+
+    int CameraOf(int index) {
+        const Json* list = root.Get("cameras");
+        const Json* g = list ? list->At(size_t(index)) : nullptr;
+        if (!g) return -1;
+        if (cameraOut.size() <= size_t(index)) cameraOut.resize(size_t(index) + 1, -2);
+        if (cameraOut[size_t(index)] != -2) return cameraOut[size_t(index)];
+        Camera c;
+        if (g->Str("type") == "orthographic") {
+            const Json* o = g->Get("orthographic");
+            c.orthographic = true;
+            if (o) { c.orthoHeight = o->Num("ymag", 1.0) * 2.0 * scale; c.nearPlane = o->Num("znear", 0.01) * scale; c.farPlane = o->Num("zfar", 1000.0) * scale; c.aspect = o->Num("ymag", 1.0) > 0 ? o->Num("xmag", 1.0) / o->Num("ymag", 1.0) : 1.0; }
+        } else if (const Json* p = g->Get("perspective")) {
+            const double yfov = p->Num("yfov", 0.8), aspect = p->Num("aspectRatio", 16.0 / 9.0);
+            c.aspect = aspect;
+            c.fieldOfView = 2.0 * std::atan(std::tan(yfov / 2.0) * aspect) * 180.0 / 3.14159265358979323846;   // across the width
+            c.nearPlane = p->Num("znear", 0.01) * scale;
+            if (p->Has("zfar")) c.farPlane = p->Num("zfar", 1000.0) * scale;
+        }
+        const int at = int(out.cameras.size());
+        out.cameras.push_back(c);
+        return cameraOut[size_t(index)] = at;
+    }
+
+    int LightOf(int index) {
+        const Json* ext = root.Get("extensions");
+        const Json* punctual = ext ? ext->Get("KHR_lights_punctual") : nullptr;
+        const Json* list = punctual ? punctual->Get("lights") : nullptr;
+        const Json* g = list ? list->At(size_t(index)) : nullptr;
+        if (!g) return -1;
+        if (lightOut.size() <= size_t(index)) lightOut.resize(size_t(index) + 1, -2);
+        if (lightOut[size_t(index)] != -2) return lightOut[size_t(index)];
+        Light l;
+        const std::string type = g->Str("type");
+        l.type = type == "directional" ? LightType::Directional : type == "spot" ? LightType::Spot : LightType::Point;
+        if (const Json* c = g->Get("color")) for (int k = 0; k < 3 && size_t(k) < c->Size(); ++k) l.colour[k] = float(c->list[size_t(k)].number);
+        l.intensity = g->Num("intensity", 1.0);
+        if (l.type == LightType::Spot) if (const Json* s = g->Get("spot")) l.cone = 2.0 * s->Num("outerConeAngle", 0.7853981634) * 180.0 / 3.14159265358979323846;
+        Tell("light strengths are taken as given: glTF's candela and lux are not converted");
+        const int at = int(out.lights.size());
+        out.lights.push_back(l);
+        return lightOut[size_t(index)] = at;
+    }
+
+    void AddNode(int index, int parent, std::vector<int>& visiting) {
+        const Json* list = root.Get("nodes");
+        const Json* g = list ? list->At(size_t(index)) : nullptr;
+        if (!g || std::find(visiting.begin(), visiting.end(), index) != visiting.end() || visiting.size() > 256) return;
+        Node n;
+        n.parent = parent;
+        n.name = WideOf(g->Str("name"));
+        Matrix m;
+        if (const Json* f = g->Get("matrix")) {
+            if (f->Size() == 16) for (int c = 0; c < 4; ++c) for (int r = 0; r < 4; ++r) m.m[r][c] = f->list[size_t(c * 4 + r)].number;
+            for (int r = 0; r < 3; ++r) m.m[r][3] *= scale;
+        } else {
+            double t[3] = {0, 0, 0}, q[4] = {0, 0, 0, 1}, s[3] = {1, 1, 1};
+            if (const Json* f = g->Get("translation")) for (int k = 0; k < 3 && size_t(k) < f->Size(); ++k) t[k] = f->list[size_t(k)].number * scale;
+            if (const Json* f = g->Get("rotation")) for (int k = 0; k < 4 && size_t(k) < f->Size(); ++k) q[k] = f->list[size_t(k)].number;
+            if (const Json* f = g->Get("scale")) for (int k = 0; k < 3 && size_t(k) < f->Size(); ++k) s[k] = f->list[size_t(k)].number;
+            m = FromQuaternion(q, t, s);
+        }
+        Decompose(m, RotationOrder::XYZ, n.translation, n.rotation, n.scale);
+        n.softimageScaling = false;   // glTF passes a parent's scale on as a matrix product
+        if (g->Has("mesh")) {
+            const int gm = g->Int("mesh", -1);
+            const int mesh = MeshOf(gm);
+            if (mesh >= 0) {
+                n.mesh = mesh;
+                n.materials = meshMaterials[size_t(gm)];
+                if (n.name.empty()) {
+                    const Json* meshes = root.Get("meshes");
+                    const Json* mj = meshes ? meshes->At(size_t(gm)) : nullptr;
+                    if (mj) n.name = WideOf(mj->Str("name"));
+                }
+            }
+            if (g->Has("skin")) Tell("skins are not imported yet");
+        }
+        if (g->Has("camera")) n.camera = CameraOf(g->Int("camera", -1));
+        if (const Json* ext = g->Get("extensions"))
+            if (const Json* l = ext->Get("KHR_lights_punctual")) n.light = LightOf(l->Int("light", -1));
+        if (n.name.empty()) n.name = (n.camera >= 0 ? L"Camera_" : n.light >= 0 ? L"Light_" : n.mesh >= 0 ? L"Mesh_" : L"Node_") + std::to_wstring(index);
+        const int mine = int(out.nodes.size());
+        out.nodes.push_back(n);
+        visiting.push_back(index);
+        if (const Json* children = g->Get("children")) for (const Json& c : children->list) AddNode(int(c.number), mine, visiting);
+        visiting.pop_back();
+    }
+
+    void Build() {
+        out.centimetresPerUnit = 10.0;
+        scale = 100.0 / out.centimetresPerUnit;   // metres to Softimage units
+        std::vector<int> roots;
+        const Json* scenes = root.Get("scenes");
+        const int chosen = root.Has("scene") ? root.Int("scene", 0) : 0;
+        if (scenes && scenes->At(size_t(chosen))) {
+            if (const Json* n = scenes->At(size_t(chosen))->Get("nodes")) for (const Json& r : n->list) roots.push_back(int(r.number));
+            if (scenes->Size() > 1) Tell("the file has several scenes: only scene " + std::to_string(chosen) + " is imported");
+        } else if (const Json* nodes = root.Get("nodes")) {   // no scene: nodes that are nobody's child
+            std::set<int> children;
+            for (const Json& n : nodes->list) if (const Json* c = n.Get("children")) for (const Json& i : c->list) children.insert(int(i.number));
+            for (size_t i = 0; i < nodes->Size(); ++i) if (!children.count(int(i))) roots.push_back(int(i));
+        }
+        std::vector<int> visiting;
+        for (int r : roots) AddNode(r, -1, visiting);
+        if (const Json* animations = root.Get("animations")) if (animations->Size() > 0) Tell("animations are not imported yet");
+        if (root.Has("skins")) Tell("skins are not imported yet");
+    }
+};
+
+}  // namespace
+
+bool ImportGltf(const std::wstring& path, Scene& scene, const ImportOptions&, std::vector<std::wstring>& notes, std::wstring& error) {
+    try {
+        Importer importer(path, scene, notes);
+        if (!importer.Load(error)) return false;
+        importer.Build();
+        if (scene.nodes.empty()) { error = L"the file has no objects"; return false; }
+        return true;
+    } catch (const std::exception& e) {
+        error = L"the file could not be read: " + WideOf(e.what());
+        return false;
+    }
+}
+
+}  // namespace xf

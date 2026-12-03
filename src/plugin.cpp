@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 #include "fbx_io.h"
+#include "gltf_io.h"
 #include "xsi_scene.h"
 
 #define PLUGIN_EXPORT extern "C" __declspec(dllexport)
@@ -44,7 +45,7 @@ std::vector<X3DObject> Selected() {
 }
 
 // The file named in the command's argument, or else asked for; empty: cancelled.
-std::wstring FileFrom(Context& context, bool save) {
+std::wstring FileFrom(Context& context, bool save, const wchar_t* filter = L"FBX (*.fbx)\0*.fbx\0All files\0*.*\0", const wchar_t* extension = L"fbx") {
     const CValueArray arguments = context.GetAttribute(L"Arguments");
     if (arguments.GetCount() > 0) {
         const CString given = arguments[0];
@@ -54,8 +55,8 @@ std::wstring FileFrom(Context& context, bool save) {
     wchar_t path[MAX_PATH] = {};
     OPENFILENAMEW dialog{sizeof dialog};
     dialog.hwndOwner = GetActiveWindow(); dialog.lpstrFile = path; dialog.nMaxFile = MAX_PATH;
-    dialog.lpstrFilter = L"FBX (*.fbx)\0*.fbx\0All files\0*.*\0";
-    dialog.lpstrDefExt = L"fbx";
+    dialog.lpstrFilter = filter;
+    dialog.lpstrDefExt = extension;
     dialog.Flags = save ? OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR : OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     const BOOL chosen = save ? GetSaveFileNameW(&dialog) : GetOpenFileNameW(&dialog);
     return chosen ? std::wstring(path) : std::wstring();
@@ -71,16 +72,36 @@ CStatus Define(CRef& ref, const wchar_t* description) {
 }
 
 // Builds under the scene root and gives the top objects.
-std::vector<X3DObject> Build(const xf::Scene& scene, std::vector<std::wstring>& notes, bool phongMaterials = false) {
+std::vector<X3DObject> Build(const xf::Scene& scene, std::vector<std::wstring>& notes, int materialType = 0) {
     std::vector<X3DObject> created, tops;
-    BuildScene(scene, Application().GetActiveSceneRoot(), created, notes, phongMaterials);
+    BuildScene(scene, Application().GetActiveSceneRoot(), created, notes, materialType);
     for (size_t i = 0; i < scene.nodes.size(); ++i) if (scene.nodes[i].parent < 0 && created[i].IsValid()) tops.push_back(created[i]);
     return tops;
 }
 
 // What the import options page last held (the menu import asks; a script names its own).
-LONG g_materialType = 0;   // 0 Cycles Principled BSDF (Softimage Phong when the Sycles add-on is not there), 1 Softimage Phong, 2 no materials
+LONG g_materialType = 0;   // 0 Cycles Principled BSDF (Softimage Phong when the Sycles add-on is not there), 1 Softimage Phong, 2 no materials, 3 Vulkan PBR
+LONG g_gltfMaterialType = 3;   // the same for glTF files
 bool g_findTextures = true, g_animation = true, g_instances = true;
+
+// Opens the import options page (modal); false: cancelled. The values it holds are left in the arguments and remembered.
+bool AskOptions(const wchar_t* title, LONG& materialType, bool& findTextures, bool& animation, bool& instances) {
+    Application app;
+    g_materialType = materialType;
+    CustomProperty page;
+    if (app.GetActiveSceneRoot().AddProperty(L"XsiFbxImportOptions", false, L"XsiFbxImportOptions", page) != CStatus::OK) return true;   // no page: go on with what the command said
+    CValueArray ia; ia.Add(page.GetFullName()); ia.Add(CValue()); ia.Add(title); ia.Add((LONG)siModal); ia.Add(true); CValue ir;
+    const CStatus st = app.ExecuteCommand(L"InspectObj", ia, ir);
+    if (st == CStatus::OK) {
+        materialType = LONG(page.GetParameterValue(L"materialtype"));
+        findTextures = bool(page.GetParameterValue(L"findtextures"));
+        animation = bool(page.GetParameterValue(L"animation"));
+        instances = bool(page.GetParameterValue(L"instances"));
+        g_findTextures = findTextures; g_animation = animation; g_instances = instances;
+    }
+    CValueArray da; da.Add(page.GetFullName()); CValue dr; app.ExecuteCommand(L"DeleteObj", da, dr);
+    return st == CStatus::OK;
+}
 
 }  // namespace
 
@@ -91,6 +112,7 @@ PLUGIN_EXPORT CStatus XSILoadPlugin(PluginRegistrar& reg) {
     reg.PutVersion(0, 1);
     reg.RegisterCommand(L"XsiFbxExport", L"XsiFbxExport");
     reg.RegisterCommand(L"XsiFbxImport", L"XsiFbxImport");
+    reg.RegisterCommand(L"XsiFbxImportGltf", L"XsiFbxImportGltf");
     reg.RegisterCommand(L"XsiFbxCopy", L"XsiFbxCopy");
     reg.RegisterMenu(siMenuMainFileExportID, L"XsiFbxExportMenu", true, false);
     reg.RegisterMenu(siMenuMainFileImportID, L"XsiFbxImportMenu", true, false);
@@ -103,7 +125,7 @@ PLUGIN_EXPORT CStatus XSIUnloadPlugin(const PluginRegistrar&) { return CStatus::
 PLUGIN_EXPORT CStatus XsiFbxImportOptions_Define(CRef& ref) {
     CustomProperty p = Context(ref).GetSource();
     Parameter q;
-    p.AddParameter(L"materialtype", CValue::siInt4, siPersistable, L"Materials", L"", g_materialType, 0, 2, 0, 2, q);
+    p.AddParameter(L"materialtype", CValue::siInt4, siPersistable, L"Materials", L"", g_materialType, 0, 3, 0, 3, q);
     p.AddParameter(L"findtextures", CValue::siBool, siPersistable, L"Pictures Beside the File", L"", g_findTextures, q);
     p.AddParameter(L"animation", CValue::siBool, siPersistable, L"Animation", L"", g_animation, q);
     p.AddParameter(L"instances", CValue::siBool, siPersistable, L"Keep Instances", L"", g_instances, q);
@@ -118,6 +140,7 @@ PLUGIN_EXPORT CStatus XsiFbxImportOptions_DefineLayout(CRef& ref) {
     kinds.Add(L"Cycles Principled BSDF"); kinds.Add((LONG)0);
     kinds.Add(L"Softimage Phong"); kinds.Add((LONG)1);
     kinds.Add(L"None"); kinds.Add((LONG)2);
+    kinds.Add(L"Vulkan PBR (XsiVulkanViewport)"); kinds.Add((LONG)3);
     l.AddEnumControl(L"materialtype", kinds, L"Type", siControlCombo);
     l.AddItem(L"findtextures", L"Pictures Beside the File");
     l.EndGroup();
@@ -141,6 +164,7 @@ PLUGIN_EXPORT CStatus XsiFbxImportMenu_Init(CRef& ref) {
     Menu menu = context.GetSource();
     MenuItem item;
     menu.AddCommandItem(L"FBX 2020 (XsiFbx)...", L"XsiFbxImport", item);
+    menu.AddCommandItem(L"glTF 2.0 / GLB (XsiFbx)...", L"XsiFbxImportGltf", item);
     return CStatus::OK;
 }
 
@@ -222,32 +246,64 @@ PLUGIN_EXPORT CStatus XsiFbxImport_Execute(CRef& ref) {
     // asked for the file by the menu: the options page opens too (Cancel stops the import)
     const bool askedForFile = arguments.GetCount() == 0 || CString(arguments[0]).Length() == 0;
     if (askedForFile && Application().IsInteractive()) {
-        Application app;
-        CustomProperty page;
-        if (app.GetActiveSceneRoot().AddProperty(L"XsiFbxImportOptions", false, L"XsiFbxImportOptions", page) == CStatus::OK) {
-            CValueArray ia; ia.Add(page.GetFullName()); ia.Add(CValue()); ia.Add(L"FBX Import"); ia.Add((LONG)siModal); ia.Add(true); CValue ir;
-            const CStatus st = app.ExecuteCommand(L"InspectObj", ia, ir);
-            if (st == CStatus::OK) {
-                g_materialType = LONG(page.GetParameterValue(L"materialtype"));
-                g_findTextures = bool(page.GetParameterValue(L"findtextures"));
-                g_animation = bool(page.GetParameterValue(L"animation"));
-                g_instances = bool(page.GetParameterValue(L"instances"));
-            }
-            CValueArray da; da.Add(page.GetFullName()); CValue dr; app.ExecuteCommand(L"DeleteObj", da, dr);
-            if (st != CStatus::OK) return CStatus::OK;   // cancelled
-            materialType = g_materialType;
-            options.materials = materialType != 2;
-            options.findTextures = g_findTextures;
-            options.animation = g_animation;
-            options.instances = g_instances;
-        }
+        bool findTextures = g_findTextures, animation = g_animation, instances = g_instances;
+        materialType = g_materialType;
+        if (!AskOptions(L"FBX Import", materialType, findTextures, animation, instances)) return CStatus::OK;   // cancelled
+        g_materialType = materialType;
+        options.materials = materialType != 2;
+        options.findTextures = findTextures;
+        options.animation = animation;
+        options.instances = instances;
     }
     if (!xf::ImportFbx(path, scene, options, notes, error)) {
         Warn(notes);
         Log(L"import failed: " + error, siErrorMsg);
         return CStatus::OK;
     }
-    Build(scene, notes, materialType == 1);
+    Build(scene, notes, int(materialType));
+    Warn(notes);
+    Log(std::to_wstring(scene.nodes.size()) + L" object(s), " + std::to_wstring(scene.meshes.size()) + L" mesh(es) imported from " + path);
+    context.PutAttribute(L"ReturnValue", CValue(LONG(scene.nodes.size())));
+    return CStatus::OK;
+}
+
+PLUGIN_EXPORT CStatus XsiFbxImportGltf_Init(CRef& ref) {
+    Define(ref, L"Import a glTF 2.0 file (.gltf or .glb)");
+    Context context(ref);
+    Command command = context.GetSource();
+    command.GetArguments().Add(L"MaterialType", (LONG)3);   // 0 Cycles Principled BSDF, 1 Softimage Phong, 2 none, 3 Vulkan PBR (the Cycles kind without the XsiVulkanViewport add-on)
+    return CStatus::OK;
+}
+
+// Returns the number of objects made; -1: the file could not be read.
+PLUGIN_EXPORT CStatus XsiFbxImportGltf_Execute(CRef& ref) {
+    Context context(ref);
+    context.PutAttribute(L"ReturnValue", CValue(LONG(-1)));
+    const std::wstring path = FileFrom(context, false, L"glTF (*.gltf;*.glb)\0*.gltf;*.glb\0All files\0*.*\0", L"glb");
+    if (path.empty()) return CStatus::OK;
+    const CValueArray arguments = context.GetAttribute(L"Arguments");
+    LONG materialType = arguments.GetCount() > 1 ? LONG(arguments[1]) : g_gltfMaterialType;
+    const bool askedForFile = arguments.GetCount() == 0 || CString(arguments[0]).Length() == 0;
+    xf::ImportOptions options;
+    if (askedForFile && Application().IsInteractive()) {
+        bool findTextures = false, animation = true, instances = true;
+        materialType = g_gltfMaterialType;
+        if (!AskOptions(L"glTF Import", materialType, findTextures, animation, instances)) return CStatus::OK;
+        g_gltfMaterialType = materialType;
+        options.instances = instances;
+        options.animation = animation;
+    }
+    std::vector<std::wstring> notes;
+    xf::Scene scene;
+    std::wstring error;
+    if (!xf::ImportGltf(path, scene, options, notes, error)) {
+        Warn(notes);
+        Log(L"glTF import failed: " + error, siErrorMsg);
+        return CStatus::OK;
+    }
+    if (materialType == 2) scene.materials.clear();
+    for (xf::Node& n : scene.nodes) if (materialType == 2) n.materials.clear();
+    Build(scene, notes, int(materialType));
     Warn(notes);
     Log(std::to_wstring(scene.nodes.size()) + L" object(s), " + std::to_wstring(scene.meshes.size()) + L" mesh(es) imported from " + path);
     context.PutAttribute(L"ReturnValue", CValue(LONG(scene.nodes.size())));

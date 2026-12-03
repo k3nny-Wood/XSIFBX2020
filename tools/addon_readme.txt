@@ -11,7 +11,11 @@ USE
   File > Import > FBX 2020 (XsiFbx)...   asks for the file and the options (Materials: Cycles Principled BSDF,
                                          Softimage Phong or None; pictures beside the file; animation; instances),
                                          then builds the file's objects under the scene root
+  File > Import > glTF 2.0 / GLB (XsiFbx)...   reads a .gltf or .glb: hierarchy, meshes, UVs, materials with their
+                                         pictures (the Vulkan PBR node of the XsiVulkanViewport add-on, Cycles or
+                                         Phong), cameras and lights. Not yet: skins, morph targets, animation.
   From a script:
+    Application.XsiFbxImportGltf File, MaterialType   (3 = Vulkan PBR, the default)
     Application.XsiFbxExport File, SelectionOnly, Ascii, EmbedTextures, Animation
     Application.XsiFbxImport File, Materials, FindTextures, Animation, Instances, MaterialType
     (MaterialType 0 = Cycles Principled BSDF, 1 = Softimage Phong)

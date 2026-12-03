@@ -18,7 +18,9 @@ The add-on is written to `workgroup\Addons\XsiFbx`. In Softimage, connect the `w
 - **File > Export > FBX 2020 (XsiFbx)...** writes the selected objects and their children; with nothing selected, every
   mesh, null, model, camera and light under the scene root.
 - **File > Import > FBX 2020 (XsiFbx)...** asks for the file, then for the import options (the **Materials** type: Cycles Principled BSDF, Softimage Phong or none; pictures beside the file; animation; keep instances), and builds the file's objects under the scene root. Cancel stops the import. From a script, `MaterialType` 0 is Cycles Principled BSDF and 1 is Softimage Phong; the options page only opens when the command has to ask for the file itself.
+- **File > Import > glTF 2.0 / GLB (XsiFbx)...** reads a `.gltf` (with its `.bin` and pictures) or a `.glb`. See [glTF import](#gltf-import).
 - Scripting:
+  - `Application.XsiFbxImportGltf File, MaterialType` (0 Cycles Principled BSDF, 1 Softimage Phong, 2 none, 3 Vulkan PBR, the default)
   - `Application.XsiFbxExport File, SelectionOnly, Ascii, EmbedTextures, Animation`
   - `Application.XsiFbxImport File, Materials, FindTextures, Animation, Instances, MaterialType`
 
@@ -63,6 +65,28 @@ other up axes and units: a Softimage unit counts as 10 cm.
   holding the mesh (so it gains a level in the hierarchy), the others are instances of that model.
 - Objects get a copy of their own instead when their materials differ, when they have children, or when bones or shape
   keys move them. `Instances` set to False gives every object its own copy.
+
+## glTF import
+
+Reads glTF 2.0 (`.gltf` and `.glb`) through the same exchange form as FBX, so objects are built the same way. The file's metres
+become Softimage units (1 m = 10 units).
+
+- **Carried:** the node hierarchy with its transforms, meshes (every primitive becomes polygons on one mesh, one material
+  slot per primitive; vertices at the same place are joined, normals and UVs stay per corner; a primitive without normals
+  is flat shaded), two UV sets, vertex colours, strips and fans, sparse accessors, cameras, KHR_lights_punctual lights
+  (strengths are taken as given, not converted from candela or lux).
+- **Materials** (the **Materials** type on the options page, default Vulkan PBR):
+  - **Vulkan PBR** builds the node of the XsiVulkanViewport add-on with glTF's inputs: base colour picture, the packed
+    occlusion/roughness/metallic picture, normal picture and scale, occlusion picture and strength, emissive picture, colour
+    and strength, alpha mode (opaque, mask with its cutoff, blend), opacity, IOR, specular, transmission. Without that add-on
+    the Cycles kind (or Phong) is made instead. A base colour factor is ignored where a picture is on the base colour.
+  - Cycles Principled BSDF and Softimage Phong use what they can read (colours, factors, base colour, normal, emission and
+    occlusion pictures); the packed roughness/metallic picture needs the Vulkan type.
+- **Pictures** held inside the file are written to a `<file>_textures` folder beside it (Softimage needs files); other
+  pictures are found by their path relative to the file. WebP and KTX2 pictures are not readable by Softimage and are noted.
+- **Not carried yet:** skins, morph targets, animation (each is noted), Draco and meshopt compression (the import stops),
+  texture transforms, material variants, other material extensions (noted), point and line primitives, second UV sets
+  for pictures.
 
 ## Limits
 

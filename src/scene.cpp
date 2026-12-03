@@ -32,7 +32,7 @@ struct Report {
 }  // namespace
 
 const char* const kMapNames[MapCount] = {"BaseColour", "Metallic", "Roughness", "Glossiness", "Specular", "Normal", "Bump", "Displacement",
-                                          "Opacity", "Emission", "Occlusion", "Transmission"};
+                                          "Opacity", "Emission", "Occlusion", "Transmission", "Packed"};
 
 Matrix operator*(const Matrix& a, const Matrix& b) {
     Matrix r;

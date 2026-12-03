@@ -263,11 +263,74 @@ Sub XfBuildPhong(xfOld)
     End If
 End Sub
 
+)vbs"
+LR"vbs(
+Function XfScreen(xfLin)   ' linear light -> the colour a picker shows
+    If xfLin <= 0.0031308 Then
+        XfScreen = 12.92 * xfLin
+    Else
+        XfScreen = 1.055 * (xfLin ^ (1 / 2.4)) - 0.055
+    End If
+    If XfScreen > 1 Then XfScreen = 1
+End Function
+
+Function XfDisplay(xfValue)
+    If xfLinear Then XfDisplay = XfScreen(xfValue) Else XfDisplay = xfValue
+End Function
+
+Sub XfVkPicture(xfKey, xfTo)
+    Set xfImage = Application.CreateShaderFromProgID("Softimage.txt2d-image-explicit.1.0", xfPath, "img_" & xfKey)
+    Set xfClip = Application.SICreateImageClip2(xfMaps(xfKey))
+    XfWire xfClip(0).FullName, xfImage.FullName & ".tex"
+    XfWire xfImage.FullName, xfTo
+End Sub
+
+' The Vulkan PBR node of the XsiVulkanViewport add-on (glTF's inputs). A picture on a colour or number input replaces its value.
+Sub XfBuildVulkan(xfSurface, xfOld)
+    XfWire xfSurface.FullName & ".out", xfPath & ".surface"
+    Application.DisconnectAndDeleteOrUnnestShaders xfOld, xfPath
+    xfPort = xfSurface.FullName & "."
+    XfColour xfPort & "albedo", XfDisplay(xfRed), XfDisplay(xfGreen), XfDisplay(xfBlue)
+    Application.SetValue xfPort & "metallic", xfMetallic
+    Application.SetValue xfPort & "roughness", xfRoughness
+    Application.SetValue xfPort & "ior", xfIor
+    Application.SetValue xfPort & "specular", xfSpecFactor
+    XfColour xfPort & "specular_color", xfSpecRed, xfSpecGreen, xfSpecBlue
+    Application.SetValue xfPort & "transmission", xfTransmission
+    Application.SetValue xfPort & "alpha_mode", xfAlphaMode
+    Application.SetValue xfPort & "opacity", xfOpacity
+    Application.SetValue xfPort & "alpha_cutoff", xfCutoff
+    Application.SetValue xfPort & "normal_scale", xfNormalScale
+    Application.SetValue xfPort & "ao_strength", xfOcclusion
+    XfColour xfPort & "emissive", XfDisplay(xfGlowRed), XfDisplay(xfGlowGreen), XfDisplay(xfGlowBlue)
+    Application.SetValue xfPort & "emissive_strength", xfGlowStrength
+    If xfMaps.Exists("BaseColour") Then XfVkPicture "BaseColour", xfPort & "albedo"
+    If xfMaps.Exists("Packed") Then XfVkPicture "Packed", xfPort & "orm_map"
+    If xfMaps.Exists("Normal") Then XfVkPicture "Normal", xfPort & "normal_map"
+    If xfMaps.Exists("Occlusion") Then XfVkPicture "Occlusion", xfPort & "ao_map"
+    If xfMaps.Exists("Emission") And (xfGlowRed + xfGlowGreen + xfGlowBlue) > 0 Then XfVkPicture "Emission", xfPort & "emissive"
+    If xfMaps.Exists("Packed") Then
+        Application.SetValue xfPort & "roughness", 1
+        Application.SetValue xfPort & "metallic", 1
+    End If
+End Sub
+
 Function XfMake()
     Set xfMaterial = Application.ActiveProject.ActiveScene.ActiveMaterialLibrary.CreateMaterial("Phong", xfName)
     xfPath = xfMaterial.FullName
     xfOld = xfMaterial.Shaders(0).FullName   ' the new material's own Phong shader, named as the material
     Set xfSurface = Nothing
+    If xfVulkan Then
+        On Error Resume Next
+        Set xfSurface = Application.CreateShaderFromProgID("XsiVulkanViewport.XsiVkPBR.1.0", xfPath, "vkpbr")
+        Err.Clear
+        On Error GoTo 0
+        If Not xfSurface Is Nothing Then
+            XfBuildVulkan xfSurface, xfOld
+            XfMake = xfPath
+            Exit Function
+        End If
+    End If
     If Not xfPhongOnly Then
         On Error Resume Next
         Set xfSurface = XfNode("PrincipledBSDF", "cycPrincipledBSDF")
@@ -320,9 +383,13 @@ std::wstring MaterialBuilder::Make(int index, std::vector<std::wstring>& notes) 
     if (name.empty() || iswdigit(name[0])) name = L"Material_" + name;
     const float glow = (std::max)((std::max)(m.emission[0], m.emission[1]), (std::max)(m.emission[2], 1.0f));
     std::wostringstream o;
-    o << L"Dim xfMaps, xfName, xfRed, xfGreen, xfBlue, xfMetallic, xfRoughness, xfSpecular, xfOpacity, xfTransmission, xfIor, xfGlowRed, xfGlowGreen, xfGlowBlue, xfGlowStrength, xfPhongOnly\n";
+    o << L"Dim xfMaps, xfName, xfRed, xfGreen, xfBlue, xfMetallic, xfRoughness, xfSpecular, xfOpacity, xfTransmission, xfIor, xfGlowRed, xfGlowGreen, xfGlowBlue, xfGlowStrength, xfPhongOnly, xfVulkan, xfLinear, xfAlphaMode, xfCutoff, xfNormalScale, xfOcclusion, xfSpecFactor, xfSpecRed, xfSpecGreen, xfSpecBlue\n";
     o << L"xfName = " << Quoted(name) << L"\n";
     o << L"xfPhongOnly = " << (phong_ ? L"True" : L"False") << L"\n";
+    o << L"xfVulkan = " << (vulkan_ ? L"True" : L"False") << L"\n";
+    o << L"xfLinear = " << (m.linear ? L"True" : L"False") << L"\n";
+    o << L"xfAlphaMode = " << m.alphaMode << L"\nxfCutoff = " << Decimal(m.alphaCutoff) << L"\nxfNormalScale = " << Decimal(m.normalScale) << L"\nxfOcclusion = " << Decimal(m.occlusionStrength) << L"\n";
+    o << L"xfSpecFactor = " << Decimal(m.specularFactor) << L"\nxfSpecRed = " << Decimal(m.specularColour[0]) << L"\nxfSpecGreen = " << Decimal(m.specularColour[1]) << L"\nxfSpecBlue = " << Decimal(m.specularColour[2]) << L"\n";
     const std::pair<const wchar_t*, double> values[] = {
         {L"xfRed", m.colour[0]}, {L"xfGreen", m.colour[1]}, {L"xfBlue", m.colour[2]}, {L"xfMetallic", m.metallic}, {L"xfRoughness", m.roughness},
         {L"xfSpecular", m.specular}, {L"xfOpacity", m.opacity}, {L"xfTransmission", m.transmission}, {L"xfIor", m.ior},

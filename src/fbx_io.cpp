@@ -469,7 +469,7 @@ FbxSurfaceMaterial* WriteMaterial(FbxScene* scene, const Material& in) {
         p.Set(FbxDouble(values[i]));
     }
     for (int i = 0; i < MapCount; ++i) {
-        if (in.maps[i].empty()) continue;
+        if (in.maps[i].empty() || !kMapProperties[i][0]) continue;
         FbxProperty property = m->FindProperty(kMapProperties[i][0]);
         if (!property.IsValid()) {
             property = FbxProperty::Create(m, FbxDouble3DT, kMapProperties[i][0]);
