@@ -88,17 +88,31 @@ void ReadCycles(const Shader& surface, xf::Material& out) {
     out.opacity = Number(surface, L"Alpha", out.opacity);
     out.transmission = Number(surface, L"TransmissionWeight", out.transmission);
     out.ior = Number(surface, L"IOR", out.ior);
+    out.coat = Number(surface, L"CoatWeight", 0.0f);
+    out.coatRoughness = Number(surface, L"CoatRoughness", out.coatRoughness);
+    out.sheen = Number(surface, L"SheenWeight", 0.0f);
+    out.sheenRoughness = Number(surface, L"SheenRoughness", out.sheenRoughness);
+    Colour(surface, L"SheenTint", out.sheenColour);
+    out.anisotropy = Number(surface, L"Anisotropic", 0.0f);
+    out.anisotropyRotation = Number(surface, L"AnisotropicRotation", 0.0f);
     float glow[3] = {0, 0, 0};
     if (Colour(surface, L"EmissionColor", glow)) {
         const float strength = Number(surface, L"EmissionStrength", 1.0f);
         for (int i = 0; i < 3; ++i) out.emission[i] = glow[i] * strength;
     }
-    const Shader base = SourceShader(Input(surface, L"BaseColor"));
-    if (Is(base, L"mixcolor")) {   // colour times ambient occlusion
-        out.maps[xf::MapBaseColour] = Picture(Input(base, L"A"));
-        const Shader occlusion = SourceShader(Input(base, L"B"));
-        // a picture split by a Separate Color node: its red is the occlusion
-        out.maps[xf::MapOcclusion] = Is(occlusion, L"separatecolor") ? Picture(Input(occlusion, L"Color")) : Picture(Input(base, L"B"));
+    Shader base = SourceShader(Input(surface, L"BaseColor"));
+    if (Is(base, L"mixcolor")) {   // the picture times a colour (glTF's factor) and/or times ambient occlusion
+        for (int depth = 0; depth < 3 && Is(base, L"mixcolor"); ++depth) {
+            const Shader other = SourceShader(Input(base, L"B"));
+            if (other.IsValid()) {
+                // a picture split by a Separate Color node: its red is the occlusion
+                out.maps[xf::MapOcclusion] = Is(other, L"separatecolor") ? Picture(Input(other, L"Color")) : Picture(Input(base, L"B"));
+            } else Colour(base, L"B", out.colour);
+            const Shader below = SourceShader(Input(base, L"A"));
+            if (Is(below, L"mixcolor")) { base = below; continue; }
+            out.maps[xf::MapBaseColour] = Picture(Input(base, L"A"));
+            break;
+        }
     } else {
         out.maps[xf::MapBaseColour] = Picture(Input(surface, L"BaseColor"));
     }
@@ -146,6 +160,16 @@ void ReadVulkan(const Shader& surface, xf::Material& out) {
     float tint[3] = {1, 1, 1};
     if (Colour(surface, L"specular_color", tint) && tint[0] + tint[1] + tint[2] > 0.0f) for (int i = 0; i < 3; ++i) out.specularColour[i] = tint[i];
     out.transmission = Number(surface, L"transmission", 0.0f);
+    out.coat = Number(surface, L"coat", 0.0f);
+    out.coatRoughness = Number(surface, L"coat_roughness", out.coatRoughness);
+    out.sheen = Number(surface, L"sheen", 0.0f);
+    out.sheenRoughness = Number(surface, L"sheen_roughness", out.sheenRoughness);
+    {
+        float sheenColour[3] = {0, 0, 0};
+        if (Colour(surface, L"sheen_color", sheenColour)) for (int i = 0; i < 3; ++i) out.sheenColour[i] = ToLinear(sheenColour[i]);
+    }
+    out.anisotropy = Number(surface, L"anisotropy", 0.0f);
+    out.anisotropyRotation = Number(surface, L"anisotropy_rotation", 0.0f);
     out.alphaMode = int(Number(surface, L"alpha_mode", 0.0f) + 0.5f);
     out.opacity = Number(surface, L"opacity", 1.0f);
     out.alphaCutoff = Number(surface, L"alpha_cutoff", 0.5f);
@@ -226,6 +250,19 @@ Sub XfBuildCycles(xfSurface, xfOld)
     Application.SetValue xfPort & "Alpha", xfOpacity
     Application.SetValue xfPort & "TransmissionWeight", xfTransmission
     Application.SetValue xfPort & "IOR", xfIor
+    If xfCoat > 0 Then
+        Application.SetValue xfPort & "CoatWeight", xfCoat
+        Application.SetValue xfPort & "CoatRoughness", xfCoatRough
+    End If
+    If xfSheen > 0 Then
+        Application.SetValue xfPort & "SheenWeight", xfSheen
+        Application.SetValue xfPort & "SheenRoughness", xfSheenRough
+        XfColour xfPort & "SheenTint", xfSheenRed, xfSheenGreen, xfSheenBlue
+    End If
+    If xfAniso > 0 Then
+        Application.SetValue xfPort & "Anisotropic", xfAniso
+        Application.SetValue xfPort & "AnisotropicRotation", xfAnisoRot
+    End If
     XfColour xfPort & "EmissionColor", xfGlowRed, xfGlowGreen, xfGlowBlue
     Application.SetValue xfPort & "EmissionStrength", xfGlowStrength
 
@@ -237,11 +274,20 @@ Sub XfBuildCycles(xfSurface, xfOld)
     End If
     If xfMaps.Exists("BaseColour") Then
         Set xfColourNode = XfPicture("BaseColour", True)
+        xfColourPort = xfColourNode.FullName & ".outColor"
+        If xfTinted Then   ' glTF's base colour factor times the picture
+            Set xfTintNode = XfNode("MixColor", "cycMixTint")
+            Application.SetValue xfTintNode.FullName & ".Type", "Multiply"
+            Application.SetValue xfTintNode.FullName & ".Factor", 1
+            XfWire xfColourPort, xfTintNode.FullName & ".A"
+            XfColour xfTintNode.FullName & ".B", xfRed, xfGreen, xfBlue
+            xfColourPort = xfTintNode.FullName & ".outResult"
+        End If
         If xfMaps.Exists("Occlusion") Then
             Set xfMix = XfNode("MixColor", "cycMixColor")
             Application.SetValue xfMix.FullName & ".Type", "Multiply"
             Application.SetValue xfMix.FullName & ".Factor", 1
-            XfWire xfColourNode.FullName & ".outColor", xfMix.FullName & ".A"
+            XfWire xfColourPort, xfMix.FullName & ".A"
             If Not xfPacked Is Nothing And xfMaps("Occlusion") = xfMaps("Packed") Then
                 XfWire xfPacked.FullName & ".outA", xfMix.FullName & ".B"   ' the red of the packed picture
             ElseIf xfLinear Then   ' (a glTF picture: the occlusion is its red)
@@ -253,7 +299,7 @@ Sub XfBuildCycles(xfSurface, xfOld)
             End If
             XfWire xfMix.FullName & ".outResult", xfPort & "BaseColor"
         Else
-            XfWire xfColourNode.FullName & ".outColor", xfPort & "BaseColor"
+            XfWire xfColourPort, xfPort & "BaseColor"
         End If
     End If
     If xfMaps.Exists("Metallic") Then
@@ -362,9 +408,25 @@ Sub XfBuildVulkan(xfSurface, xfOld)
     Application.SetValue xfPort & "alpha_cutoff", xfCutoff
     Application.SetValue xfPort & "normal_scale", xfNormalScale
     Application.SetValue xfPort & "ao_strength", xfOcclusion
+    If xfCoat > 0 Then
+        Application.SetValue xfPort & "coat", xfCoat
+        Application.SetValue xfPort & "coat_roughness", xfCoatRough
+    End If
+    If xfSheen > 0 Then
+        Application.SetValue xfPort & "sheen", xfSheen
+        Application.SetValue xfPort & "sheen_roughness", xfSheenRough
+        XfColour xfPort & "sheen_color", XfDisplay(xfSheenRed), XfDisplay(xfSheenGreen), XfDisplay(xfSheenBlue)
+    End If
+    If xfAniso > 0 Then
+        Application.SetValue xfPort & "anisotropy", xfAniso
+        Application.SetValue xfPort & "anisotropy_rotation", xfAnisoRot
+    End If
     XfColour xfPort & "emissive", XfDisplay(xfGlowRed), XfDisplay(xfGlowGreen), XfDisplay(xfGlowBlue)
     Application.SetValue xfPort & "emissive_strength", xfGlowStrength
-    If xfMaps.Exists("BaseColour") Then XfVkPicture "BaseColour", xfPort & "albedo"
+    If xfMaps.Exists("BaseColour") Then
+        XfColour xfPort & "albedo_tint", XfDisplay(xfRed), XfDisplay(xfGreen), XfDisplay(xfBlue)   ' glTF's factor times the picture
+        XfVkPicture "BaseColour", xfPort & "albedo"
+    End If
     If xfMaps.Exists("Packed") Then XfVkPicture "Packed", xfPort & "orm_map"
     If xfMaps.Exists("Roughness") Then XfVkPicture "Roughness", xfPort & "roughness"
     If xfMaps.Exists("Metallic") Then XfVkPicture "Metallic", xfPort & "metallic"
@@ -446,13 +508,16 @@ std::wstring MaterialBuilder::Make(int index, std::vector<std::wstring>& notes) 
     if (name.empty() || iswdigit(name[0])) name = L"Material_" + name;
     const float glow = (std::max)((std::max)(m.emission[0], m.emission[1]), (std::max)(m.emission[2], 1.0f));
     std::wostringstream o;
-    o << L"Dim xfMaps, xfName, xfRed, xfGreen, xfBlue, xfMetallic, xfRoughness, xfSpecular, xfOpacity, xfTransmission, xfIor, xfGlowRed, xfGlowGreen, xfGlowBlue, xfGlowStrength, xfPhongOnly, xfVulkan, xfLinear, xfAlphaMode, xfCutoff, xfNormalScale, xfOcclusion, xfSpecFactor, xfSpecRed, xfSpecGreen, xfSpecBlue\n";
+    o << L"Dim xfMaps, xfName, xfRed, xfGreen, xfBlue, xfMetallic, xfRoughness, xfSpecular, xfOpacity, xfTransmission, xfIor, xfGlowRed, xfGlowGreen, xfGlowBlue, xfGlowStrength, xfPhongOnly, xfVulkan, xfLinear, xfAlphaMode, xfCutoff, xfNormalScale, xfOcclusion, xfSpecFactor, xfSpecRed, xfSpecGreen, xfSpecBlue, xfCoat, xfCoatRough, xfSheen, xfSheenRough, xfSheenRed, xfSheenGreen, xfSheenBlue, xfAniso, xfAnisoRot, xfTinted, xfColourPort\n";
     o << L"xfName = " << Quoted(name) << L"\n";
     o << L"xfPhongOnly = " << (phong_ ? L"True" : L"False") << L"\n";
     o << L"xfVulkan = " << (vulkan_ ? L"True" : L"False") << L"\n";
     o << L"xfLinear = " << (m.linear ? L"True" : L"False") << L"\n";
     o << L"xfAlphaMode = " << m.alphaMode << L"\nxfCutoff = " << Decimal(m.alphaCutoff) << L"\nxfNormalScale = " << Decimal(m.normalScale) << L"\nxfOcclusion = " << Decimal(m.occlusionStrength) << L"\n";
     o << L"xfSpecFactor = " << Decimal(m.specularFactor) << L"\nxfSpecRed = " << Decimal(m.specularColour[0]) << L"\nxfSpecGreen = " << Decimal(m.specularColour[1]) << L"\nxfSpecBlue = " << Decimal(m.specularColour[2]) << L"\n";
+    o << L"xfTinted = " << (m.linear && !m.maps[xf::MapBaseColour].empty() && (m.colour[0] < 0.999f || m.colour[1] < 0.999f || m.colour[2] < 0.999f) ? L"True" : L"False") << L"\n";
+    o << L"xfCoat = " << Decimal(m.coat) << L"\nxfCoatRough = " << Decimal(m.coatRoughness) << L"\nxfSheen = " << Decimal(m.sheen) << L"\nxfSheenRough = " << Decimal(m.sheenRoughness) << L"\n";
+    o << L"xfSheenRed = " << Decimal(m.sheenColour[0]) << L"\nxfSheenGreen = " << Decimal(m.sheenColour[1]) << L"\nxfSheenBlue = " << Decimal(m.sheenColour[2]) << L"\nxfAniso = " << Decimal(m.anisotropy) << L"\nxfAnisoRot = " << Decimal(m.anisotropyRotation) << L"\n";
     const std::pair<const wchar_t*, double> values[] = {
         {L"xfRed", m.colour[0]}, {L"xfGreen", m.colour[1]}, {L"xfBlue", m.colour[2]}, {L"xfMetallic", m.metallic}, {L"xfRoughness", m.roughness},
         {L"xfSpecular", m.specular}, {L"xfOpacity", m.opacity}, {L"xfTransmission", m.transmission}, {L"xfIor", m.ior},

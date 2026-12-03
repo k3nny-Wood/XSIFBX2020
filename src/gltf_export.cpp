@@ -163,7 +163,7 @@ struct Exporter {
     std::vector<Image> images;
     std::map<std::string, int> textureOf, imageOf;
     std::set<std::string> told, imageNames;
-    bool usesLights = false, usesEmissiveStrength = false, usesIor = false, usesTransmission = false, usesSpecular = false;
+    bool usesLights = false, usesEmissiveStrength = false, usesIor = false, usesTransmission = false, usesSpecular = false, usesCoat = false, usesSheen = false, usesAnisotropy = false;
 
     Exporter(const Scene& s, const GltfExportOptions& o, std::vector<std::wstring>& n) : in(s), options(o), notes(n), k(s.centimetresPerUnit / 100.0) {}
 
@@ -362,6 +362,21 @@ struct Exporter {
                 e.EndObj();
                 usesSpecular = true; any = true;
             }
+        }
+        if (m.coat > 0.001f) {
+            e.Key("KHR_materials_clearcoat").Obj().Key("clearcoatFactor").Num(m.coat).Key("clearcoatRoughnessFactor").Num(m.coatRoughness).EndObj();
+            usesCoat = true; any = true;
+        }
+        if (m.sheen > 0.001f) {   // the weight is folded into the colour
+            const double c[3] = {m.sheenColour[0] * m.sheen, m.sheenColour[1] * m.sheen, m.sheenColour[2] * m.sheen};
+            if (c[0] + c[1] + c[2] > 0.0) {
+                e.Key("KHR_materials_sheen").Obj().Key("sheenColorFactor").Nums(c, 3).Key("sheenRoughnessFactor").Num(m.sheenRoughness).EndObj();
+                usesSheen = true; any = true;
+            }
+        }
+        if (m.anisotropy > 0.001f) {
+            e.Key("KHR_materials_anisotropy").Obj().Key("anisotropyStrength").Num(m.anisotropy).Key("anisotropyRotation").Num(m.anisotropyRotation * 6.283185307179586).EndObj();
+            usesAnisotropy = true; any = true;
         }
         e.EndObj();
         if (any) o.Key("extensions").Raw(e.s);
@@ -769,6 +784,9 @@ struct Exporter {
         if (usesIor) used.push_back("KHR_materials_ior");
         if (usesTransmission) used.push_back("KHR_materials_transmission");
         if (usesSpecular) used.push_back("KHR_materials_specular");
+        if (usesCoat) used.push_back("KHR_materials_clearcoat");
+        if (usesSheen) used.push_back("KHR_materials_sheen");
+        if (usesAnisotropy) used.push_back("KHR_materials_anisotropy");
         if (!used.empty()) { j.Key("extensionsUsed").Arr(); for (const std::string& u : used) j.Str(u); j.EndArr(); }
         j.Key("scene").Int(0);
         j.Key("scenes").Arr().Obj().Key("nodes").Arr();

@@ -67,6 +67,9 @@ struct Material {
     int alphaMode = 0;                   // 0 opaque, 1 mask, 2 blend
     float alphaCutoff = 0.5f, normalScale = 1.0f, occlusionStrength = 1.0f;
     float specularFactor = 1.0f, specularColour[3] = {1, 1, 1};
+    float coat = 0.0f, coatRoughness = 0.03f;                       // KHR_materials_clearcoat
+    float sheen = 0.0f, sheenRoughness = 0.5f, sheenColour[3] = {1, 1, 1};   // KHR_materials_sheen (weight 1 when the file has it; linear colour)
+    float anisotropy = 0.0f, anisotropyRotation = 0.0f;             // KHR_materials_anisotropy (the rotation in turns, as Cycles has it)
     std::wstring maps[MapCount];         // full paths; empty: none
     bool HasMaps() const { for (const std::wstring& m : maps) if (!m.empty()) return true; return false; }
 };

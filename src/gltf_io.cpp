@@ -549,8 +549,25 @@ struct Importer {
                 if (const Json* c = e->Get("specularColorFactor")) for (int k = 0; k < 3 && size_t(k) < c->Size(); ++k) m.specularColour[k] = float(c->list[size_t(k)].number);
                 if (e->Has("specularTexture") || e->Has("specularColorTexture")) Tell("specular pictures are not read");
             }
+            if (const Json* e = extensions->Get("KHR_materials_clearcoat")) {
+                m.coat = float(e->Num("clearcoatFactor", 0.0));
+                m.coatRoughness = float(e->Num("clearcoatRoughnessFactor", 0.0));
+                if (e->Has("clearcoatTexture") || e->Has("clearcoatRoughnessTexture") || e->Has("clearcoatNormalTexture")) Tell("clearcoat pictures are not read");
+            }
+            if (const Json* e = extensions->Get("KHR_materials_sheen")) {
+                float colour[3] = {0, 0, 0};
+                if (const Json* c = e->Get("sheenColorFactor")) for (int k = 0; k < 3 && size_t(k) < c->Size(); ++k) colour[k] = float(c->list[size_t(k)].number);
+                if (colour[0] + colour[1] + colour[2] > 0.0f) { m.sheen = 1.0f; for (int k = 0; k < 3; ++k) m.sheenColour[k] = colour[k]; }
+                m.sheenRoughness = float(e->Num("sheenRoughnessFactor", 0.0));
+                if (e->Has("sheenColorTexture") || e->Has("sheenRoughnessTexture")) Tell("sheen pictures are not read");
+            }
+            if (const Json* e = extensions->Get("KHR_materials_anisotropy")) {
+                m.anisotropy = float(e->Num("anisotropyStrength", 0.0));
+                m.anisotropyRotation = float(e->Num("anisotropyRotation", 0.0) / 6.283185307179586);
+                if (e->Has("anisotropyTexture")) Tell("anisotropy pictures are not read");
+            }
             for (const auto& e : extensions->members) {
-                if (e.first == "KHR_materials_emissive_strength" || e.first == "KHR_materials_ior" || e.first == "KHR_materials_transmission" || e.first == "KHR_materials_specular" || e.first == "KHR_materials_unlit" || e.first == "KHR_texture_transform") continue;
+                if (e.first == "KHR_materials_clearcoat" || e.first == "KHR_materials_sheen" || e.first == "KHR_materials_anisotropy" || e.first == "KHR_materials_emissive_strength" || e.first == "KHR_materials_ior" || e.first == "KHR_materials_transmission" || e.first == "KHR_materials_specular" || e.first == "KHR_materials_unlit" || e.first == "KHR_texture_transform") continue;
                 Tell("material extension " + e.first + " is not carried (" + Utf8Of(m.name) + ")");
             }
         } else m.ior = 1.5f;
@@ -564,7 +581,9 @@ struct Importer {
                      m.colour[0], m.colour[1], m.colour[2], m.emission[0], m.emission[1], m.emission[2], m.metallic, m.roughness, m.specular, m.opacity, m.transmission, m.ior,
                      m.alphaMode, m.alphaCutoff, m.normalScale, m.occlusionStrength, m.specularFactor, m.specularColour[0], m.specularColour[1], m.specularColour[2],
                      chosen.on ? 1 : 0, chosen.a, chosen.b, chosen.c, chosen.d, chosen.e, chosen.f);
-            signature = text;
+            char layers[256];
+            snprintf(layers, sizeof layers, "|%.6g %.6g|%.6g %.6g %.6g %.6g %.6g|%.6g %.6g", m.coat, m.coatRoughness, m.sheen, m.sheenRoughness, m.sheenColour[0], m.sheenColour[1], m.sheenColour[2], m.anisotropy, m.anisotropyRotation);
+            signature = std::string(text) + layers;
             for (int i = 0; i < MapCount; ++i) signature += "|" + Utf8Of(m.maps[i]);
         }
         const auto alike = materialBySignature.find(signature);

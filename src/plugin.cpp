@@ -337,7 +337,8 @@ PLUGIN_EXPORT CStatus XsiExport_Execute(CRef& ref) {
     std::wstring path = FileFrom(context, true, L"glTF binary (*.glb)\0*.glb\0glTF (*.gltf)\0*.gltf\0FBX (*.fbx)\0*.fbx\0", L"glb", L"glb|gltf|fbx");
     if (path.empty()) return CStatus::OK;
     if (ExtensionOf(path).empty()) path += L".glb";
-    if (Application().IsInteractive() && !AskExportUnit(L"Export Units")) return CStatus::OK;   // cancelled
+    const bool named = arguments.GetCount() > 0 && CString(arguments[0]).Length() > 0;   // a script that names its file is not asked
+    if (!named && Application().IsInteractive() && !AskExportUnit(L"Export Units")) return CStatus::OK;   // cancelled
     const bool fbx = ExtensionOf(path) == L".fbx";
     CValueArray passed;
     passed.Add(CValue(CString(path.c_str())));

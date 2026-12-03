@@ -168,3 +168,10 @@ become Softimage units (1 m = 10 units, or what "One unit is (cm)" says).
     python test\interop_instances.py               the same for Blender's linked duplicates
 
 `Application.XsiFbxCopy(File)` copies the selection through a file and reports every difference.
+
+### Clearcoat, sheen, anisotropy and the colour factor
+glTF's KHR_materials_clearcoat, KHR_materials_sheen and KHR_materials_anisotropy are read and written (factors only: their pictures
+are not read). They set the Principled BSDF's Coat, Sheen and Anisotropic inputs, or the Vulkan PBR node's `coat`, `sheen` and
+`anisotropy` inputs. A material's baseColorFactor now multiplies its colour picture (a MixColor Multiply node in Cycles, the node's
+`albedo_tint` in the Vulkan PBR kind); before, the factor was lost when a picture was wired.
+
