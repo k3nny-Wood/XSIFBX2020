@@ -253,6 +253,8 @@ struct Exporter {
 
     // ---- materials ----
     std::map<int, int> materialOut;
+    std::map<std::string, int> materialByContent;   // materials alike but for their names are written once
+    int merged = 0;
 
     static bool Bright(const float c[3]) { return c[0] + c[1] + c[2] > 0.0f; }
 
@@ -366,8 +368,15 @@ struct Exporter {
         if (has(MapBump) || has(MapDisplacement)) Tell(m.name + L": bump and displacement pictures are not written");
         if (has(MapSpecular) || has(MapTransmission)) Tell(m.name + L": specular and transmission pictures are not written");
         o.EndObj();
+        const std::string head = "{\"name\":" + Out::Quote(name);
+        const std::string content = o.s.compare(0, head.size(), head) == 0 ? o.s.substr(head.size()) : o.s;
+        const auto same = materialByContent.find(content);
+        if (same != materialByContent.end()) {
+            if (++merged == 1) Tell(L"materials that are alike apart from their names are written once");
+            return materialOut[index] = same->second;
+        }
         materials.push_back(o.s);
-        return materialOut[index] = int(materials.size()) - 1;
+        return materialOut[index] = materialByContent[content] = int(materials.size()) - 1;
     }
 
     // ---- meshes ----

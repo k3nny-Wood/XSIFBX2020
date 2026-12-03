@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -468,6 +469,8 @@ struct Importer {
     // ---- materials ----
     int defaultMaterial = -1;
     std::vector<int> materialIndex;   // glTF material -> out.materials
+    std::map<std::string, int> materialBySignature;
+    int mergedMaterials = 0;
 
     int DefaultMaterial() {
         if (defaultMaterial >= 0) return defaultMaterial;
@@ -553,8 +556,25 @@ struct Importer {
         } else m.ior = 1.5f;
         for (float& c : m.emission) c *= glow;
         m.specular = 0.5f;   // Cycles' level for the glTF default
+        // materials alike but for their names are one (a file with hundreds of copies would otherwise make hundreds of materials)
+        std::string signature;
+        {
+            char text[512];
+            snprintf(text, sizeof text, "%.6g %.6g %.6g|%.6g %.6g %.6g|%.6g %.6g %.6g %.6g %.6g %.6g|%d %.6g %.6g %.6g|%.6g %.6g %.6g %.6g|%d %.6g %.6g %.6g %.6g %.6g %.6g",
+                     m.colour[0], m.colour[1], m.colour[2], m.emission[0], m.emission[1], m.emission[2], m.metallic, m.roughness, m.specular, m.opacity, m.transmission, m.ior,
+                     m.alphaMode, m.alphaCutoff, m.normalScale, m.occlusionStrength, m.specularFactor, m.specularColour[0], m.specularColour[1], m.specularColour[2],
+                     chosen.on ? 1 : 0, chosen.a, chosen.b, chosen.c, chosen.d, chosen.e, chosen.f);
+            signature = text;
+            for (int i = 0; i < MapCount; ++i) signature += "|" + Utf8Of(m.maps[i]);
+        }
+        const auto alike = materialBySignature.find(signature);
+        if (alike != materialBySignature.end()) {
+            if (++mergedMaterials == 1) Tell("materials that are alike apart from their names are made once");
+            return materialIndex[size_t(index)] = alike->second;
+        }
         const int at = int(out.materials.size());
         out.materials.push_back(m);
+        materialBySignature[signature] = at;
         if (chosen.on) uvOf[at] = chosen;   // tiling and the like: worked into the UVs of the polygons with this material
         if (mismatch) Tell("the pictures of " + Utf8Of(m.name) + " have different texture transforms: the base colour's is used for all of them");
         return materialIndex[size_t(index)] = at;
