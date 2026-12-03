@@ -15,8 +15,10 @@ The add-on is written to `workgroup\Addons\XsiFbx`. In Softimage, connect the `w
 
 ## Use
 
-- **File > Export > FBX 2020 (XsiFbx)...** writes the selected objects and their children; with nothing selected, every
-  mesh, null, model, camera and light under the scene root.
+- **File > Export > XsiExport...** is the one export for glTF, GLB and FBX. It asks for the file in one Save dialog and the writer
+  follows the file's type (`.glb`, `.gltf`, `.fbx`). It writes the selected objects and their children; with nothing selected, every
+  mesh, null, model, camera and light under the scene root. See [glTF export](#gltf-export) for glTF; `XsiFbxExport` is the FBX
+  writer it calls.
 - **File > Import > XsiImport...** is the one import for FBX, glTF and GLB. It asks for the file, picks the reader by the
   file's type, and opens the options page (the **Materials** type: Cycles Principled BSDF, Softimage Phong, none or Vulkan
   PBR; pictures beside the file; animation; keep instances), then builds the file's objects under the scene root. Cancel
@@ -69,6 +71,32 @@ other up axes and units: a Softimage unit counts as 10 cm.
   holding the mesh (so it gains a level in the hierarchy), the others are instances of that model.
 - Objects get a copy of their own instead when their materials differ, when they have children, or when bones or shape
   keys move them. `Instances` set to False gives every object its own copy.
+
+## glTF export
+
+`.glb` writes one file with everything inside; `.gltf` writes the JSON, a `.bin` and the pictures in a `<name>_textures` folder.
+From a script: `Application.XsiExportGltf File, SelectionOnly, Animation` (or `Application.XsiExport File, SelectionOnly, Animation`,
+which picks FBX or glTF by the file's type). Y up, metres (1 unit = 0.1 m), the same objects as the FBX export (the selection, or
+everything without one).
+
+- **Carried:** hierarchy and transforms, meshes (polygons are triangulated; one vertex per place, normal, UV and colour; smooth
+  normals that stop at hard edges where the mesh has none of its own; two UV sets; vertex colours; one primitive per material),
+  cameras, point, spot and directional lights (as candela and lux, the reverse of the import), skins (the four strongest joints per
+  vertex, inverse bind matrices), shape keys with their weights, and the animation (transforms and shape weights, a key per frame).
+- **Materials** are read from the Vulkan PBR node, the Cycles Principled BSDF (also through Separate Color, Invert and Mix Color
+  nodes) or Softimage's own surfaces, and written in glTF's metallic-roughness model. **Pictures are packed as glTF wants them:**
+  separate roughness (or glossiness, inverted), metallic and occlusion pictures become one picture with occlusion in red,
+  roughness in green and metallic in blue (a roughness value with no picture is written into green as a constant, and so on);
+  an opacity picture becomes the alpha of the colour picture. A packed picture (the Vulkan node's ORM input, or a glTF import)
+  is used as it is. PNG and JPEG pictures are copied as they are, other types are converted to PNG.
+- Written as extensions where needed: KHR_lights_punctual, KHR_materials_emissive_strength (emission above 1), KHR_materials_ior,
+  KHR_materials_transmission, KHR_materials_specular. Alpha mode (blend, or mask with its cutoff) follows the Vulkan node's setting,
+  or opacity below 1.
+- **Not written:** bump, displacement, specular and transmission pictures; texture tiling and offsets; area lights (written as point
+  lights); the animation of camera lenses and light strengths; Softimage's way of passing a parent's scale on (glTF has only the
+  matrix product); model instances become separate nodes that share their mesh.
+- Checked by importing the files in Blender: the packed picture splits into Roughness (green) and Metallic (blue), pictures, alpha
+  modes, skins with their animation and shape keys come through.
 
 ## glTF import
 

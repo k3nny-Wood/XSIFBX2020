@@ -23,6 +23,7 @@
 #include <vector>
 #include "fbx_io.h"
 #include "gltf_io.h"
+#include "gltf_export.h"
 #include "xsi_scene.h"
 
 #define PLUGIN_EXPORT extern "C" __declspec(dllexport)
@@ -45,7 +46,7 @@ std::vector<X3DObject> Selected() {
 }
 
 // The file named in the command's argument, or else asked for; empty: cancelled.
-std::wstring FileFrom(Context& context, bool save, const wchar_t* filter = L"FBX (*.fbx)\0*.fbx\0All files\0*.*\0", const wchar_t* extension = L"fbx") {
+std::wstring FileFrom(Context& context, bool save, const wchar_t* filter = L"FBX (*.fbx)\0*.fbx\0All files\0*.*\0", const wchar_t* extension = L"fbx", const wchar_t* extensions = nullptr) {
     const CValueArray arguments = context.GetAttribute(L"Arguments");
     if (arguments.GetCount() > 0) {
         const CString given = arguments[0];
@@ -59,7 +60,45 @@ std::wstring FileFrom(Context& context, bool save, const wchar_t* filter = L"FBX
     dialog.lpstrDefExt = extension;
     dialog.Flags = save ? OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR : OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     const BOOL chosen = save ? GetSaveFileNameW(&dialog) : GetOpenFileNameW(&dialog);
-    return chosen ? std::wstring(path) : std::wstring();
+    if (!chosen) return std::wstring();
+    std::wstring result(path);
+    // a name typed without a type gets the one of the filter chosen (`extensions`: one per filter, separated by |)
+    if (save && extensions && result.find(L'.', result.find_last_of(L"\\/") == std::wstring::npos ? 0 : result.find_last_of(L"\\/")) == std::wstring::npos) {
+        std::wstring list(extensions), pick;
+        size_t from = 0;
+        for (DWORD i = 1; ; ++i) {
+            const size_t bar = list.find(L'|', from);
+            pick = list.substr(from, bar == std::wstring::npos ? std::wstring::npos : bar - from);
+            if (i >= dialog.nFilterIndex || bar == std::wstring::npos) break;
+            from = bar + 1;
+        }
+        if (!pick.empty()) result += L"." + pick;
+    }
+    return result;
+}
+
+// What an export takes: the selected objects, or with nothing selected (or the whole scene asked for) everything but the camera
+// and light rigs XSI makes.
+std::vector<X3DObject> ExportRoots(bool selectionOnly) {
+    std::vector<X3DObject> roots = selectionOnly ? Selected() : std::vector<X3DObject>();
+    if (roots.empty()) {
+        const CRefArray children = Application().GetActiveSceneRoot().GetChildren();
+        for (LONG i = 0; i < children.GetCount(); ++i) {
+            const X3DObject child(children[i]);
+            if (!child.IsValid()) continue;
+            const CString type = child.GetType();
+            if (type == L"polymsh" || type == L"null" || type == L"#model" || type == L"camera" || type == L"light" || type == L"CameraRoot") roots.push_back(child);
+        }
+    }
+    return roots;
+}
+
+std::wstring ExtensionOf(const std::wstring& path) {
+    const size_t dot = path.find_last_of(L'.'), cut = path.find_last_of(L"\\/");
+    if (dot == std::wstring::npos || (cut != std::wstring::npos && dot < cut)) return std::wstring();
+    std::wstring ext = path.substr(dot);
+    for (wchar_t& c : ext) c = wchar_t(towlower(c));
+    return ext;
 }
 
 CStatus Define(CRef& ref, const wchar_t* description) {
@@ -112,6 +151,8 @@ PLUGIN_EXPORT CStatus XSILoadPlugin(PluginRegistrar& reg) {
     reg.PutName(L"XsiFbx");
     reg.PutVersion(0, 1);
     reg.RegisterCommand(L"XsiFbxExport", L"XsiFbxExport");
+    reg.RegisterCommand(L"XsiExportGltf", L"XsiExportGltf");
+    reg.RegisterCommand(L"XsiExport", L"XsiExport");
     reg.RegisterCommand(L"XsiFbxImport", L"XsiFbxImport");
     reg.RegisterCommand(L"XsiFbxImportGltf", L"XsiFbxImportGltf");
     reg.RegisterCommand(L"XsiImport", L"XsiImport");
@@ -157,7 +198,7 @@ PLUGIN_EXPORT CStatus XsiFbxExportMenu_Init(CRef& ref) {
     Context context(ref);
     Menu menu = context.GetSource();
     MenuItem item;
-    menu.AddCommandItem(L"FBX 2020 (XsiFbx)...", L"XsiFbxExport", item);
+    menu.AddCommandItem(L"XsiExport...", L"XsiExport", item);   // glTF, GLB and FBX
     return CStatus::OK;
 }
 
@@ -190,16 +231,7 @@ PLUGIN_EXPORT CStatus XsiFbxExport_Execute(CRef& ref) {
     options.ascii = arguments.GetCount() > 2 && bool(arguments[2]);
     options.embedTextures = arguments.GetCount() > 3 && bool(arguments[3]);
 
-    std::vector<X3DObject> roots = selectionOnly ? Selected() : std::vector<X3DObject>();
-    if (roots.empty()) {   // nothing selected, or the whole scene asked for: everything but the camera and light rigs XSI makes
-        const CRefArray children = Application().GetActiveSceneRoot().GetChildren();
-        for (LONG i = 0; i < children.GetCount(); ++i) {
-            const X3DObject child(children[i]);
-            if (!child.IsValid()) continue;
-            const CString type = child.GetType();
-            if (type == L"polymsh" || type == L"null" || type == L"#model" || type == L"camera" || type == L"light" || type == L"CameraRoot") roots.push_back(child);
-        }
-    }
+    const std::vector<X3DObject> roots = ExportRoots(selectionOnly);
     if (roots.empty()) { Log(L"nothing to export", siWarningMsg); return CStatus::OK; }
     const std::wstring path = FileFrom(context, true);
     if (path.empty()) return CStatus::OK;
@@ -214,6 +246,73 @@ PLUGIN_EXPORT CStatus XsiFbxExport_Execute(CRef& ref) {
     else Log(std::to_wstring(scene.nodes.size()) + L" object(s), " + std::to_wstring(scene.meshes.size()) + L" mesh(es) written to " + path);
     context.PutAttribute(L"ReturnValue", CValue(ok));
     return CStatus::OK;
+}
+
+PLUGIN_EXPORT CStatus XsiExportGltf_Init(CRef& ref) {
+    Define(ref, L"Export objects to a glTF 2.0 file (.glb, or .gltf with its .bin and pictures)");
+    Context context(ref);
+    Command command = context.GetSource();
+    command.GetArguments().Add(L"SelectionOnly", true);
+    command.GetArguments().Add(L"Animation", true);
+    return CStatus::OK;
+}
+
+// Returns true when the file was written.
+PLUGIN_EXPORT CStatus XsiExportGltf_Execute(CRef& ref) {
+    Context context(ref);
+    context.PutAttribute(L"ReturnValue", CValue(false));
+    const CValueArray arguments = context.GetAttribute(L"Arguments");
+    const bool selectionOnly = arguments.GetCount() < 2 || bool(arguments[1]);
+    const std::vector<X3DObject> roots = ExportRoots(selectionOnly);
+    if (roots.empty()) { Log(L"nothing to export", siWarningMsg); return CStatus::OK; }
+    std::wstring path = FileFrom(context, true, L"glTF binary (*.glb)\0*.glb\0glTF (*.gltf)\0*.gltf\0", L"glb", L"glb|gltf");
+    if (path.empty()) return CStatus::OK;
+    if (ExtensionOf(path).empty()) path += L".glb";
+    xf::GltfExportOptions options;
+    options.binary = ExtensionOf(path) != L".gltf";
+    options.animation = arguments.GetCount() < 3 || bool(arguments[2]);
+    std::vector<std::wstring> notes;
+    xf::Scene scene;
+    ReadScene(roots, scene, notes, options.animation);
+    std::wstring error;
+    const bool ok = xf::ExportGltf(path, scene, options, notes, error);
+    Warn(notes);
+    if (!ok) Log(L"glTF export failed: " + error, siErrorMsg);
+    else Log(std::to_wstring(scene.nodes.size()) + L" object(s), " + std::to_wstring(scene.meshes.size()) + L" mesh(es) written to " + path);
+    context.PutAttribute(L"ReturnValue", CValue(ok));
+    return CStatus::OK;
+}
+
+PLUGIN_EXPORT CStatus XsiExport_Init(CRef& ref) {
+    Define(ref, L"Export objects to a glTF, GLB or FBX file (the format follows the file's type)");
+    Context context(ref);
+    Command command = context.GetSource();
+    command.GetArguments().Add(L"SelectionOnly", true);
+    command.GetArguments().Add(L"Animation", true);
+    return CStatus::OK;
+}
+
+// One Save dialog for every format; the type of the file chosen decides the writer. Returns true when the file was written.
+PLUGIN_EXPORT CStatus XsiExport_Execute(CRef& ref) {
+    Context context(ref);
+    context.PutAttribute(L"ReturnValue", CValue(false));
+    const CValueArray arguments = context.GetAttribute(L"Arguments");
+    const bool selectionOnly = arguments.GetCount() < 2 || bool(arguments[1]);
+    const bool animation = arguments.GetCount() < 3 || bool(arguments[2]);
+    if (ExportRoots(selectionOnly).empty()) { Log(L"nothing to export", selectionOnly ? siWarningMsg : siWarningMsg); return CStatus::OK; }
+    std::wstring path = FileFrom(context, true, L"glTF binary (*.glb)\0*.glb\0glTF (*.gltf)\0*.gltf\0FBX (*.fbx)\0*.fbx\0", L"glb", L"glb|gltf|fbx");
+    if (path.empty()) return CStatus::OK;
+    if (ExtensionOf(path).empty()) path += L".glb";
+    const bool fbx = ExtensionOf(path) == L".fbx";
+    CValueArray passed;
+    passed.Add(CValue(CString(path.c_str())));
+    passed.Add(CValue(selectionOnly));
+    if (fbx) { passed.Add(CValue(false)); passed.Add(CValue(false)); }   // binary, pictures by path
+    passed.Add(CValue(animation));
+    CValue result;
+    const CStatus status = Application().ExecuteCommand(fbx ? L"XsiFbxExport" : L"XsiExportGltf", passed, result);
+    context.PutAttribute(L"ReturnValue", result);
+    return status;
 }
 
 PLUGIN_EXPORT CStatus XsiFbxImport_Init(CRef& ref) {
@@ -280,7 +379,7 @@ PLUGIN_EXPORT CStatus XsiImport_Execute(CRef& ref) {
     context.PutAttribute(L"ReturnValue", CValue(LONG(-1)));
     const CValueArray arguments = context.GetAttribute(L"Arguments");
     const bool named = arguments.GetCount() > 0 && CString(arguments[0]).Length() > 0;
-    const std::wstring path = FileFrom(context, false, L"FBX, glTF and GLB *.fbx;*.gltf;*.glb FBX (*.fbx) *.fbx glTF / GLB (*.gltf;*.glb) *.gltf;*.glb All files *.* ", L"fbx");
+    const std::wstring path = FileFrom(context, false, L"FBX, glTF and GLB\0*.fbx;*.gltf;*.glb\0FBX (*.fbx)\0*.fbx\0glTF / GLB (*.gltf;*.glb)\0*.gltf;*.glb\0All files\0*.*\0", L"fbx");
     if (path.empty()) return CStatus::OK;
     std::wstring ext = path.size() > 4 ? path.substr(path.find_last_of(L'.') == std::wstring::npos ? path.size() : path.find_last_of(L'.')) : std::wstring();
     for (wchar_t& c : ext) c = towlower(c);

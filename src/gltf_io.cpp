@@ -1,4 +1,5 @@
 #include "gltf_io.h"
+#include "image_ops.h"
 #include <windows.h>
 #include <algorithm>
 #include <array>
@@ -510,6 +511,14 @@ struct Importer {
             m.roughness = float(pbr->Num("roughnessFactor", 1.0));
             picture(pbr->Get("baseColorTexture"), MapBaseColour);
             picture(pbr->Get("metallicRoughnessTexture"), MapPacked);
+            // The slot is for a picture packed with occlusion in red, roughness in green and metallic in blue. A greyscale picture
+            // there (some exporters put a plain roughness picture in it) would give metallic its roughness: it is roughness only.
+            if (!m.maps[MapPacked].empty() && IsGreyscale(m.maps[MapPacked])) {
+                m.maps[MapRoughness] = m.maps[MapPacked];
+                m.maps[MapPacked].clear();
+                if (!pbr->Has("metallicFactor")) m.metallic = 0.0f;
+                Tell("the metallic-roughness picture of " + Utf8Of(m.name) + " is greyscale: used as a roughness picture only");
+            }
         }
         const Json* normal = g->Get("normalTexture");
         picture(normal, MapNormal);

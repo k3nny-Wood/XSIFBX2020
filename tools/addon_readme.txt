@@ -6,8 +6,9 @@ INSTALL
   This is a separate add-on: Softimage's own FBX plug-in stays as it is.
 
 USE
-  File > Export > FBX 2020 (XsiFbx)...   writes the selected objects and their children (with nothing selected, every
-                                         mesh, null, model, camera and light under the scene root)
+  File > Export > XsiExport...           glTF (.glb, .gltf) or FBX by the file's type; writes the selected objects and their children
+                                         (with nothing selected, every mesh, null, model, camera and light under the scene root).
+                                         glTF packs roughness, metallic and occlusion pictures into one, as the format wants.
   File > Import > XsiImport...           FBX, glTF and GLB: asks for the file (the reader follows its type) and the options
                                          (Materials: Cycles Principled BSDF, Softimage Phong, None or Vulkan PBR; pictures
                                          beside the file; animation; instances), then builds the objects under the scene root.
@@ -16,6 +17,7 @@ USE
                                          targets and the first animation.
   From a script:
     Application.XsiFbxImportGltf File, MaterialType   (3 = Vulkan PBR, the default)
+    Application.XsiExportGltf File, SelectionOnly, Animation
     Application.XsiFbxExport File, SelectionOnly, Ascii, EmbedTextures, Animation
     Application.XsiFbxImport File, Materials, FindTextures, Animation, Instances, MaterialType
     (MaterialType 0 = Cycles Principled BSDF, 1 = Softimage Phong)

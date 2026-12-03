@@ -10,6 +10,7 @@
 #include <xsi_primitive.h>
 #include <xsi_shader.h>
 #include <algorithm>
+#include <cmath>
 #include <cwctype>
 #include <sstream>
 
@@ -79,6 +80,7 @@ bool Colour(const Shader& shader, const wchar_t* name, float into[3]) {
 }
 
 void ReadCycles(const Shader& surface, xf::Material& out) {
+    out.linear = true;   // Cycles colours are linear
     Colour(surface, L"BaseColor", out.colour);
     out.metallic = Number(surface, L"Metallic", out.metallic);
     out.roughness = Number(surface, L"Roughness", out.roughness);
@@ -94,14 +96,19 @@ void ReadCycles(const Shader& surface, xf::Material& out) {
     const Shader base = SourceShader(Input(surface, L"BaseColor"));
     if (Is(base, L"mixcolor")) {   // colour times ambient occlusion
         out.maps[xf::MapBaseColour] = Picture(Input(base, L"A"));
-        out.maps[xf::MapOcclusion] = Picture(Input(base, L"B"));
+        const Shader occlusion = SourceShader(Input(base, L"B"));
+        // a picture split by a Separate Color node: its red is the occlusion
+        out.maps[xf::MapOcclusion] = Is(occlusion, L"separatecolor") ? Picture(Input(occlusion, L"Color")) : Picture(Input(base, L"B"));
     } else {
         out.maps[xf::MapBaseColour] = Picture(Input(surface, L"BaseColor"));
     }
     const Shader rough = SourceShader(Input(surface, L"Roughness"));
+    const Shader metal = SourceShader(Input(surface, L"Metallic"));
     if (Is(rough, L"invert")) out.maps[xf::MapGlossiness] = Picture(Input(rough, L"Color"));
+    else if (Is(rough, L"separatecolor")) out.maps[xf::MapPacked] = Picture(Input(rough, L"Color"));   // glTF's packed picture: green is the roughness
     else out.maps[xf::MapRoughness] = Picture(Input(surface, L"Roughness"));
-    out.maps[xf::MapMetallic] = Picture(Input(surface, L"Metallic"));
+    if (Is(metal, L"separatecolor")) { if (out.maps[xf::MapPacked].empty()) out.maps[xf::MapPacked] = Picture(Input(metal, L"Color")); }   // blue
+    else out.maps[xf::MapMetallic] = Picture(Input(surface, L"Metallic"));
     out.maps[xf::MapSpecular] = Picture(Input(surface, L"SpecularIORLevel"));
     out.maps[xf::MapOpacity] = Picture(Input(surface, L"Alpha"));
     out.maps[xf::MapEmission] = Picture(Input(surface, L"EmissionColor"));
@@ -112,6 +119,38 @@ void ReadCycles(const Shader& surface, xf::Material& out) {
         normal = SourceShader(Input(normal, L"Normal"));
     }
     if (Is(normal, L"normalmap")) out.maps[xf::MapNormal] = Picture(Input(normal, L"Color"));
+}
+
+float ToLinear(float c) { c = (std::min)((std::max)(c, 0.0f), 1.0f); return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); }
+
+// The Vulkan PBR node of the XsiVulkanViewport add-on (glTF's inputs). Its colours are what a picker shows: made linear here.
+void ReadVulkan(const Shader& surface, xf::Material& out) {
+    out.linear = true;
+    if (Colour(surface, L"albedo", out.colour)) for (float& c : out.colour) c = ToLinear(c);
+    out.maps[xf::MapBaseColour] = Picture(Input(surface, L"albedo"));
+    out.metallic = Number(surface, L"metallic", out.metallic);
+    out.roughness = Number(surface, L"roughness", out.roughness);
+    out.maps[xf::MapMetallic] = Picture(Input(surface, L"metallic"));
+    out.maps[xf::MapRoughness] = Picture(Input(surface, L"roughness"));
+    out.maps[xf::MapPacked] = Picture(Input(surface, L"orm_map"));
+    out.maps[xf::MapNormal] = Picture(Input(surface, L"normal_map"));
+    out.maps[xf::MapOcclusion] = Picture(Input(surface, L"ao_map"));
+    float glow[3] = {0, 0, 0};
+    if (Colour(surface, L"emissive", glow)) {
+        const float strength = Number(surface, L"emissive_strength", 1.0f);
+        for (int i = 0; i < 3; ++i) out.emission[i] = ToLinear(glow[i]) * strength;
+    }
+    out.maps[xf::MapEmission] = Picture(Input(surface, L"emissive"));
+    out.ior = Number(surface, L"ior", 1.5f);
+    out.specularFactor = Number(surface, L"specular", 1.0f);
+    float tint[3] = {1, 1, 1};
+    if (Colour(surface, L"specular_color", tint) && tint[0] + tint[1] + tint[2] > 0.0f) for (int i = 0; i < 3; ++i) out.specularColour[i] = tint[i];
+    out.transmission = Number(surface, L"transmission", 0.0f);
+    out.alphaMode = int(Number(surface, L"alpha_mode", 0.0f) + 0.5f);
+    out.opacity = Number(surface, L"opacity", 1.0f);
+    out.alphaCutoff = Number(surface, L"alpha_cutoff", 0.5f);
+    out.normalScale = Number(surface, L"normal_scale", 1.0f);
+    out.occlusionStrength = Number(surface, L"ao_strength", 1.0f);
 }
 
 // Softimage's own surfaces: colour, transparency and the pictures wired to them.
@@ -327,6 +366,8 @@ Sub XfBuildVulkan(xfSurface, xfOld)
     Application.SetValue xfPort & "emissive_strength", xfGlowStrength
     If xfMaps.Exists("BaseColour") Then XfVkPicture "BaseColour", xfPort & "albedo"
     If xfMaps.Exists("Packed") Then XfVkPicture "Packed", xfPort & "orm_map"
+    If xfMaps.Exists("Roughness") Then XfVkPicture "Roughness", xfPort & "roughness"
+    If xfMaps.Exists("Metallic") Then XfVkPicture "Metallic", xfPort & "metallic"
     If xfMaps.Exists("Normal") Then XfVkPicture "Normal", xfPort & "normal_map"
     If xfMaps.Exists("Occlusion") Then XfVkPicture "Occlusion", xfPort & "ao_map"
     If xfMaps.Exists("Emission") And (xfGlowRed + xfGlowGreen + xfGlowBlue) > 0 Then XfVkPicture "Emission", xfPort & "emissive"
@@ -379,6 +420,7 @@ int MaterialReader::Add(const CRef& reference, xf::Scene& scene) {
     out.name = material.GetName().GetWideString();
     const Shader surface = SourceShader(Named(material.GetParameters(), L"surface"));
     if (Is(surface, L"principledbsdf")) ReadCycles(surface, out);
+    else if (Is(surface, L"xsivkpbr")) ReadVulkan(surface, out);
     else ReadClassic(surface, out);
     Shader relief = SourceShader(Named(material.GetParameters(), L"displacement"));
     if (!Is(relief, L"displacement")) {
