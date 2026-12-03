@@ -547,9 +547,11 @@ struct Exporter {
         Out o;
         o.Obj().Key("name").Str(Utf8Of(node.name));
         o.Key("primitives").Arr();
+        int written = 0;
         for (auto& entry : primitives) {
             Primitive& prim = entry.second;
             if (prim.index.empty()) continue;
+            ++written;
             o.Obj().Key("attributes").Obj();
             o.Key("POSITION").Int(FloatAccessor(prim.position, 3, true));
             o.Key("NORMAL").Int(FloatAccessor(prim.normal, 3, false));
@@ -592,6 +594,7 @@ struct Exporter {
             o.EndArr().EndObj();
         }
         o.EndObj();
+        if (!written) return meshOut[key] = -1;   // nothing to draw: a glTF mesh needs a primitive
         meshes.push_back(o.s);
         return meshOut[key] = int(meshes.size()) - 1;
     }
@@ -607,7 +610,7 @@ struct Exporter {
             if (n.mesh < 0 || size_t(n.mesh) >= in.meshes.size()) continue;
             meshIndex[i] = MeshOf(int(i));
             const Mesh& mesh = in.meshes[size_t(n.mesh)];
-            if (!mesh.bones.empty()) {
+            if (meshIndex[i] >= 0 && !mesh.bones.empty()) {
                 pulledOut[i] = 1;
                 std::vector<float> matrices;
                 Out s;
@@ -662,12 +665,59 @@ struct Exporter {
             usesLights = true;
             return lightIndex[size_t(l)] = int(lights.size()) - 1;
         };
-        // nodes
+        // nodes: where each stands, so that glTF's product of transforms puts it where Softimage has it
+        struct Place { int parent; double t[3], q[4], s[3]; };
+        std::vector<Place> place(count);
+        std::vector<Matrix> exact(count);   // the world transform the file gives each node (metres)
+        int moved = 0, unsolved = 0;
+        auto metres = [&](Matrix m) { for (int r = 0; r < 3; ++r) m.m[r][3] *= k; return m; };
+        // a matrix as translation, rotation and scale if it is nothing else (no shear); otherwise false
+        auto solve = [&](const Matrix& m, Place& p) {
+            double rot[3];
+            Decompose(m, RotationOrder::XYZ, p.t, rot, p.s);
+            const double one[3] = {1, 1, 1};
+            (void)one;
+            const Matrix back = Compose(p.t, rot, RotationOrder::XYZ, p.s);
+            double worst = 0.0, size = 1.0;
+            for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) { worst = (std::max)(worst, std::fabs(back.m[r][c] - m.m[r][c])); size = (std::max)(size, std::fabs(m.m[r][c])); }
+            if (worst > 1e-5 * size) return false;
+            RotationOf(rot, RotationOrder::XYZ, p.q);
+            return true;
+        };
+        auto close = [&](const Matrix& a, const Matrix& b) {
+            double worst = 0.0, size = 1.0;
+            for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) { worst = (std::max)(worst, std::fabs(a.m[r][c] - b.m[r][c])); size = (std::max)(size, std::fabs(b.m[r][c])); }
+            return worst < 1e-5 * size;
+        };
+        for (size_t i = 0; i < count; ++i) {
+            const Node& n = in.nodes[i];
+            Place& p = place[i];
+            p.parent = n.parent >= 0 && !pulledOut[i] && size_t(n.parent) < count ? n.parent : -1;
+            for (int c = 0; c < 3; ++c) { p.t[c] = n.translation[c] * k; p.s[c] = n.scale[c]; }
+            RotationOf(n.rotation, n.rotationOrder, p.q);
+            const double zero[3] = {0, 0, 0};
+            const double translation[3] = {p.t[0], p.t[1], p.t[2]};
+            const Matrix standard = (p.parent >= 0 ? exact[size_t(p.parent)] : Identity()) * Compose(translation, n.rotation, n.rotationOrder, n.scale);
+            (void)zero;
+            exact[i] = standard;
+            if (pulledOut[i] || !n.hasWorld) continue;
+            const Matrix truth = metres(n.world);
+            if (close(standard, truth)) continue;
+            if (!n.track.empty()) continue;   // an animated node keeps its own curves (it moves, so where it stood when read tells nothing)
+            Place tried = p;
+            // under the same parent, if the difference is nothing but a different local transform
+            if (p.parent >= 0 && solve(Inverse(exact[size_t(p.parent)]) * truth, tried)) { p = tried; exact[i] = truth; ++moved; continue; }
+            // else at the root, where its world transform is its own
+            tried.parent = -1;
+            if (solve(truth, tried)) { p = tried; exact[i] = truth; ++moved; continue; }
+            ++unsolved;
+        }
+        if (moved) Tell(std::to_wstring(moved) + L" object(s) were moved out of parents that scale them differently in Softimage (it passes a parent's scale on without shearing the child, which glTF cannot)");
+        if (unsolved) Tell(std::to_wstring(unsolved) + L" object(s) do not stand where Softimage has them (animated or sheared)");
         std::vector<std::vector<int>> children(count);
         std::vector<int> roots;
         for (size_t i = 0; i < count; ++i) {
-            const Node& n = in.nodes[i];
-            if (n.parent >= 0 && !pulledOut[i] && size_t(n.parent) < count) children[size_t(n.parent)].push_back(int(i));
+            if (place[i].parent >= 0) children[size_t(place[i].parent)].push_back(int(i));
             else roots.push_back(int(i));
         }
         for (size_t i = 0; i < count; ++i) {
@@ -676,12 +726,10 @@ struct Exporter {
             o.Obj().Key("name").Str(Utf8Of(n.name));
             if (!children[i].empty()) { o.Key("children").Arr(); for (int c : children[i]) o.Int(c); o.EndArr(); }
             if (!pulledOut[i]) {
-                const double t[3] = {n.translation[0] * k, n.translation[1] * k, n.translation[2] * k};
-                double q[4];
-                RotationOf(n.rotation, n.rotationOrder, q);
-                if (std::fabs(t[0]) + std::fabs(t[1]) + std::fabs(t[2]) > 1e-12) o.Key("translation").Nums(t, 3);
-                if (std::fabs(q[0]) + std::fabs(q[1]) + std::fabs(q[2]) > 1e-12) o.Key("rotation").Nums(q, 4);
-                if (std::fabs(n.scale[0] - 1) + std::fabs(n.scale[1] - 1) + std::fabs(n.scale[2] - 1) > 1e-9) o.Key("scale").Nums(n.scale, 3);
+                const Place& p = place[i];
+                if (std::fabs(p.t[0]) + std::fabs(p.t[1]) + std::fabs(p.t[2]) > 1e-12) o.Key("translation").Nums(p.t, 3);
+                if (std::fabs(p.q[0]) + std::fabs(p.q[1]) + std::fabs(p.q[2]) > 1e-12) o.Key("rotation").Nums(p.q, 4);
+                if (std::fabs(p.s[0] - 1) + std::fabs(p.s[1] - 1) + std::fabs(p.s[2] - 1) > 1e-9) o.Key("scale").Nums(p.s, 3);
             }
             if (meshIndex[i] >= 0) o.Key("mesh").Int(meshIndex[i]);
             if (skinOf[i] >= 0) o.Key("skin").Int(skinOf[i]);

@@ -8,6 +8,7 @@
 #include <xsi_geometryaccessor.h>
 #include <xsi_kinematics.h>
 #include <xsi_kinematicstate.h>
+#include <xsi_math.h>
 #include <xsi_meshbuilder.h>
 #include <xsi_model.h>
 #include <xsi_null.h>
@@ -38,6 +39,11 @@ void ReadTransform(const X3DObject& object, xf::Node& node) {
     node.rotationOrder = order >= 0 && order < 6 ? xf::RotationOrder(order) : xf::RotationOrder::XYZ;
     const CValue scaling = local.GetParameterValue(L"siscaling");
     if (!scaling.IsEmpty()) node.softimageScaling = bool(scaling);
+    // (Softimage's matrices are for row vectors: the exchange form's are their transposes)
+    const MATH::CMatrix4 global = object.GetKinematics().GetGlobal().GetTransform().GetMatrix4();
+    for (short i = 0; i < 4; ++i)
+        for (short j = 0; j < 4; ++j) node.world.m[i][j] = global.GetValue(j, i);
+    node.hasWorld = true;
 }
 
 void WriteTransform(const xf::Node& node, X3DObject& object) {

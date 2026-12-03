@@ -111,6 +111,11 @@ struct Node {
     std::vector<double> track;           // 9 per frame: translation, rotation, scale
     std::vector<double> fieldOfView;     // a camera's
     std::vector<double> intensity;       // a light's
+    // Where Softimage puts the node (its global transform at the time of reading), in the scene's units. Softimage passes a parent's
+    // scale on without shearing the child, which a product of the nodes' local transforms does not give; formats that multiply the
+    // transforms (glTF) use this to tell where a node really stands.
+    Matrix world;
+    bool hasWorld = false;
 };
 
 struct Scene {

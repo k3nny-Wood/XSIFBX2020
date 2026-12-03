@@ -93,8 +93,12 @@ everything without one).
   KHR_materials_transmission, KHR_materials_specular. Alpha mode (blend, or mask with its cutoff) follows the Vulkan node's setting,
   or opacity below 1.
 - **Not written:** bump, displacement, specular and transmission pictures; texture tiling and offsets; area lights (written as point
-  lights); the animation of camera lenses and light strengths; Softimage's way of passing a parent's scale on (glTF has only the
-  matrix product); model instances become separate nodes that share their mesh.
+  lights); the animation of camera lenses and light strengths; model instances become separate nodes that share their mesh.
+- **Scale and placement:** Softimage passes a parent's scale on to its children without shearing them; glTF multiplies the transforms,
+  which shears a rotated child of a non-uniformly scaled parent. The exporter checks where Softimage really puts every object and,
+  where the plain product would differ, writes the object's transform relative to its parent when that is exact, or else moves it
+  out to the root with its world transform (the log counts these). An object picked from inside a parent that is not exported is
+  written at its world position. Animated nodes keep their own curves.
 - Checked by importing the files in Blender: the packed picture splits into Roughness (green) and Metallic (blue), pictures, alpha
   modes, skins with their animation and shape keys come through.
 
