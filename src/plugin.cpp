@@ -164,7 +164,7 @@ PLUGIN_EXPORT CStatus XSILoadPlugin(PluginRegistrar& reg) {
     reg.RegisterProperty(L"XsiFbxExportOptions");
     reg.PutAuthor(L"XsiFbx");
     reg.PutName(L"XsiFbx");
-    reg.PutVersion(0, 1);
+    reg.PutVersion(1, 0);
     reg.RegisterCommand(L"XsiFbxExport", L"XsiFbxExport");
     reg.RegisterCommand(L"XsiExportGltf", L"XsiExportGltf");
     reg.RegisterCommand(L"XsiExport", L"XsiExport");

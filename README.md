@@ -1,7 +1,7 @@
 # XsiFbx
 
-FBX import and export for Softimage 2015 SP2, built on Autodesk's current FBX SDK. It is a separate add-on: Softimage's
-own FBX plug-in stays as it is.
+FBX and glTF / GLB import and export for Softimage 2015 SP2 (FBX through Autodesk's current FBX SDK). It is a separate add-on:
+Softimage's own FBX plug-in stays as it is.
 
 ## Build
 
@@ -127,7 +127,7 @@ become Softimage units (1 m = 10 units, or what "One unit is (cm)" says).
   - **Vulkan PBR** builds the node of the XsiVulkanViewport add-on with glTF's inputs: base colour picture, the packed
     occlusion/roughness/metallic picture, normal picture and scale, occlusion picture and strength, emissive picture, colour
     and strength, alpha mode (opaque, mask with its cutoff, blend), opacity, IOR, specular, transmission. Without that add-on
-    the Cycles kind (or Phong) is made instead. A base colour factor is ignored where a picture is on the base colour.
+    the Cycles kind (or Phong) is made instead. A base colour factor tints a picture on the base colour.
   - Cycles Principled BSDF and Softimage Phong use what they can read. For Cycles that is colours, factors, the base colour,
     normal and emission pictures, the packed picture (split with a Separate Color node: green to Roughness, blue to
     Metallic; the roughness and metallic factors are then 1) and the occlusion picture (its red channel, multiplied
@@ -175,3 +175,6 @@ are not read). They set the Principled BSDF's Coat, Sheen and Anisotropic inputs
 `anisotropy` inputs. A material's baseColorFactor now multiplies its colour picture (a MixColor Multiply node in Cycles, the node's
 `albedo_tint` in the Vulkan PBR kind); before, the factor was lost when a picture was wired.
 
+## Copyright notice
+
+This software contains Autodesk® FBX® code developed by Autodesk, Inc. Copyright 2019 Autodesk, Inc. All rights, reserved. Such code is provided “as is” and Autodesk, Inc. disclaims any and all warranties, whether express or implied, including without limitation the implied warranties of merchantability, fitness for a particular purpose or non-infringement of third party rights. In no event shall Autodesk, Inc. be liable for any direct, indirect, incidental, special, exemplary, or consequential damages (including, but not limited to, procurement of substitute goods or services; loss of use, data, or profits; or business interruption) however caused and on any theory of liability, whether in contract, strict liability, or tort (including negligence or otherwise) arising in any way out of such code.

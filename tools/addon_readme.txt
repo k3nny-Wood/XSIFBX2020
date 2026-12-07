@@ -1,4 +1,4 @@
-XsiFbx - FBX 2020 import and export for Autodesk Softimage 2015 SP2 (64 bit, Windows)
+XsiFbx 1.0 - FBX 2020 and glTF / GLB import and export for Autodesk Softimage 2015 SP2 (64 bit, Windows)
 
 INSTALL
   Drag the .xsiaddon file into a Softimage 3D view (or File > Add-On > Install), choose the User location, and
@@ -37,3 +37,6 @@ GOOD TO KNOW
   - No Softimage file is changed. Tested only with Softimage 2015 SP2 on Windows 11. Provided as is, without warranty.
 
 Source: https://github.com/k3nny-Wood/XSIFBX2020
+
+COPYRIGHT NOTICE
+  This software contains Autodesk® FBX® code developed by Autodesk, Inc. Copyright 2019 Autodesk, Inc. All rights, reserved. Such code is provided “as is” and Autodesk, Inc. disclaims any and all warranties, whether express or implied, including without limitation the implied warranties of merchantability, fitness for a particular purpose or non-infringement of third party rights. In no event shall Autodesk, Inc. be liable for any direct, indirect, incidental, special, exemplary, or consequential damages (including, but not limited to, procurement of substitute goods or services; loss of use, data, or profits; or business interruption) however caused and on any theory of liability, whether in contract, strict liability, or tort (including negligence or otherwise) arising in any way out of such code.

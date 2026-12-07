@@ -63,8 +63,8 @@ for folder, _, names in os.walk(addon):
         lines.append('a.AddOtherItem "%s", "%s"' % (os.path.join(folder, name), inside))
 lines += ['a.DefaultInstallationPath = siUserAddonPath',
           'a.SubDirectory = "XsiFbx"',
-          'a.SetAddonDetail "Name", "XSI FBX 2020"',
-          'a.SetAddonDetail "Description", "FBX 2020 import and export for Softimage 2015 SP2 (File > Import / Export > FBX 2020 (XsiFbx)), built on the current Autodesk FBX SDK."',
+          'a.SetAddonDetail "Name", "XSI FBX 2020 and glTF"',
+          'a.SetAddonDetail "Description", "FBX 2020 and glTF / GLB import and export for Softimage 2015 SP2 (File > Import > XsiImport, File > Export > XsiExport)."',
           'a.SetAddonDetail "URL", "https://github.com/k3nny-Wood/XSIFBX2020"',
           'a.Save "%s"' % package]
 batch(os.path.join(work, 'pack'), '\n'.join(lines))
